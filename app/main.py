@@ -9,7 +9,7 @@ from functools import partial
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.routes import categories, files, health, llm
+from app.api.routes import categories, files, health, llm, search
 from app.core.config import get_settings
 from app.core.database import async_session_factory, dispose_engine
 from app.services import categories as category_service
@@ -82,6 +82,7 @@ app.include_router(health.router)
 app.include_router(llm.router)
 app.include_router(files.router)
 app.include_router(categories.router)
+app.include_router(search.router)
 
 
 @app.get("/")

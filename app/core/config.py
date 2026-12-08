@@ -54,6 +54,8 @@ class Settings(BaseSettings):
     classify_min_confidence: float = 0.6
     # Maximum accepted upload size in megabytes.
     max_upload_mb: int = 25
+    # Number of matching files the "use_files" chat retrieves as sources.
+    rag_max_sources: int = 6
 
     @property
     def category_list(self) -> list[str]:

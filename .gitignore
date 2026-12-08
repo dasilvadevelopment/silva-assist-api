@@ -19,6 +19,7 @@ data/
 # Local test artifacts
 test-data/
 *.log
+logs/
 
 # Tooling caches
 .pytest_cache/

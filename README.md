@@ -63,6 +63,40 @@ corrections moves them and marks them `done`. Failures keep the file in
 bytes or `POST /{id}/reprocess` to retry. Unfinished files (pending or
 processing) are automatically re-queued on startup.
 
+## Search & RAG chat
+
+Hybrid search combines pgvector similarity with Postgres full-text
+search (`simple` config, so Dutch and English both work), merges the two
+rankings with Reciprocal Rank Fusion and returns one hit per file
+(best chunk as snippet). Metadata filters and a limit are supported:
+
+```bash
+curl "http://127.0.0.1:8000/api/search?q=restaurant+rekening&category=bills&limit=6"
+# -> {"query": "...", "results": [{"file_id", "filename", "category", "city",
+#     "document_date", "merchant", "total_amount", "currency", "snippet", "score"}]}
+
+# Aggregates over processed files (sum/count by category, city, month)
+curl "http://127.0.0.1:8000/api/files/stats?category=bills&from=2026-01-01"
+```
+
+The chat endpoint can ground answers in the ingested files with
+`use_files: true` (plus optional `filters`). The latest user message is
+rewritten into a standalone search query using the history, the hybrid
+search runs (top `RAG_MAX_SOURCES`, default 6), the chunks are injected
+as numbered sources, and the answer streams as usual. A final
+`event: sources` SSE frame carries the source list (file ids, filenames,
+snippets) for the UI. Questions about totals ("hoeveel heb ik
+besteed?") additionally include the structured aggregates:
+
+```bash
+curl -N http://127.0.0.1:8000/api/llm/chat \
+  -H 'Content-Type: application/json' \
+  -d '{"model": "qwen4", "messages": [{"role": "user", "content": "wat stond er op de bon?"}], "use_files": true}'
+```
+
+If the embedding model is unavailable the search endpoints return 503;
+a failing query rewrite falls back to the original user message.
+
 ## Useful URLs
 
 - API root: http://127.0.0.1:8000/
@@ -97,14 +131,17 @@ silva-assist-api/
 │   │   ├── ingest.py        # pipeline + single-worker queue + recovery
 │   │   ├── chunking.py      # ~350-word chunks with 50-word overlap
 │   │   ├── embeddings.py    # fastembed wrapper (dim checked at startup)
+│   │   ├── search.py        # hybrid (vector + FTS) search, RRF, stats
+│   │   ├── rag.py           # query rewrite + RAG context builder
 │   │   ├── extract.py       # PDF text / rasterised scanned pages
 │   │   ├── images.py        # resize for vision, HEIC, OCR fallback
 │   │   └── storage.py       # slugify, path building, atomic moves
 │   └── api/
 │       └── routes/
 │           ├── health.py    # /health endpoint
-│           ├── llm.py       # /api/llm proxy (chat, models)
-│           └── files.py     # /api/files upload & management
+│           ├── llm.py       # /api/llm proxy (chat, models) + RAG mode
+│           ├── search.py    # /api/search hybrid search
+│           └── files.py     # /api/files upload, management, stats
 ├── alembic/                 # migrations (0001: schema + indexes)
 ├── docker-compose.yml       # pgvector/pgvector:pg17
 ├── tests/

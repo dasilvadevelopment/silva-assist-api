@@ -143,5 +143,35 @@ Build file ingestion, auto-organising, and search/RAG, in three phases. **Stop a
     re-upload reset, 415/413). `alembic upgrade head` verified against the compose database.
   - Committed on branch `file-ingest-rag` (see `git log`; "Add file ingestion pipeline with
     RAG indexing (Phase 1)").
-- Phase 2:
+- Phase 2: done on branch `file-ingest-rag` (see `git log`).
+  - `app/services/search.py`: `hybrid_search()` runs a cosine-distance
+    pgvector leg and a `plainto_tsquery('simple', q)`/`ts_rank` FTS leg
+    (each fetching `max(30, limit*3)` candidates), merges them with
+    Reciprocal Rank Fusion (`RRF_K = 60`) and returns one hit per file
+    (best chunk as ≤800-char snippet). `compute_stats()` returns
+    count + `sum(total_amount)` overall and grouped by category/city/
+    month, restricted to `done`/`needs_review` files. Both share the
+    same `FileFilter` conditions.
+  - `app/services/rag.py`: `rewrite_query()` (short non-streaming LLM
+    call with up to 6 history messages / 300 chars each; falls back to
+    the original user message when the LLM server is unreachable),
+    `wants_stats()` (EN+NL keyword heuristic for total questions),
+    `build_rag_context()` (numbered sources + cite-only instruction +
+    optional stats block).
+  - `GET /api/search` (new router, registered in `main.py`),
+    `GET /api/files/stats` (registered above `/{file_id}` so it is not
+    swallowed by the UUID route).
+  - `POST /api/llm/chat` gained `use_files: bool` + optional `filters`.
+    RAG mode injects the context as a system message right before the
+    last user message, streams the answer unchanged, and emits a final
+    `event: sources` frame before `data: [DONE]` (re-emitted if the
+    upstream never sends `[DONE]`). Non-RAG streaming stays
+    byte-identical to upstream (covered by an existing test).
+  - New setting `RAG_MAX_SOURCES` (default 6) = retrieval limit.
+  - Tests: 87 pass (+41). `tests/test_search.py` covers RRF ordering,
+    snippet truncation, the stats keyword heuristic (EN+NL), context
+    building, rewrite fallback, and DB-backed hybrid search/stats/routes
+    with a deterministic fake embedder; `tests/test_llm.py` adds the
+    RAG chat cases (sources frame placement, context injection, stats
+    block, filter passthrough, 503 without embedder).
 - Phase 3:

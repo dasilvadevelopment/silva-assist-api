@@ -20,13 +20,15 @@ from app.models.files import Category, File, FileChunk, FileStatus
 from app.schemas.files import (
     FacetBucket,
     FileFacets,
+    FileFilter,
     FileList,
     FileOut,
     FilePatch,
+    FileStats,
     UploadResult,
 )
 from app.services import categories as category_service
-from app.services import ingest, storage
+from app.services import ingest, search, storage
 
 router = APIRouter(prefix="/api/files", tags=["files"])
 
@@ -238,6 +240,26 @@ async def file_facets(session: AsyncSession = Depends(get_db)) -> FileFacets:
         categories=[FacetBucket(value=value, count=count) for value, count in category_rows],
         cities=[FacetBucket(value=value, count=count) for value, count in city_rows],
     )
+
+
+@router.get("/stats", response_model=FileStats)
+async def file_stats(
+    category: str | None = None,
+    city: str | None = None,
+    date_from: date | None = Query(None, alias="from"),
+    date_to: date | None = Query(None, alias="to"),
+    session: AsyncSession = Depends(get_db),
+) -> FileStats:
+    """Count and summed amount, overall and grouped by category/city/month.
+
+    Only files that made it through the pipeline (``done`` or
+    ``needs_review``) are counted. Must be registered before the
+    ``/{file_id}`` route, or "stats" would be parsed as a UUID.
+    """
+    filters = FileFilter(
+        category=category, city=city, date_from=date_from, date_to=date_to
+    )
+    return await search.compute_stats(session, filters)
 
 
 @router.get("/{file_id}", response_model=FileOut)
