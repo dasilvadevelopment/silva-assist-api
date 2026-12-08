@@ -22,6 +22,14 @@ class Settings(BaseSettings):
     debug: bool = False
     api_v1_prefix: str = "/api/v1"
 
+    # Local LLM server (OpenAI-compatible), proxied by the /api/llm routes.
+    llm_base_url: str = "http://100.108.35.113:8080/v1"
+    llm_default_model: str = "qwen3.8 27b"
+    # Optional; only needed when the LLM server requires an API key.
+    llm_api_key: str | None = None
+    # Per-request timeout in seconds (also the max gap between stream chunks).
+    llm_timeout: float = 300.0
+
 
 @lru_cache
 def get_settings() -> Settings:

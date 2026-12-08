@@ -8,12 +8,14 @@ dependencies = [
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.30.0",
     "pydantic-settings>=2.4.0",
+    # Runtime dependency: the /api/llm routes stream from the LLM server
+    # through httpx.AsyncClient (also used by FastAPI's TestClient in dev).
+    "httpx>=0.27.0",
 ]
 
 [dependency-groups]
 dev = [
     "pytest>=8.3.0",
-    "httpx>=0.27.0",
 ]
 
 [build-system]
