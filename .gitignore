@@ -16,6 +16,10 @@ venv/
 # Local file storage (uploads, inbox)
 data/
 
+# Local test artifacts
+test-data/
+*.log
+
 # Tooling caches
 .pytest_cache/
 .mypy_cache/
