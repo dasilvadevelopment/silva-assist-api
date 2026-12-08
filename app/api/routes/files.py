@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from datetime import date
 from pathlib import Path
@@ -15,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.database import async_session_factory, get_db
-from app.models.files import File, FileChunk, FileStatus
+from app.models.files import Category, File, FileChunk, FileStatus
 from app.schemas.files import (
     FacetBucket,
     FileFacets,
@@ -24,9 +25,12 @@ from app.schemas.files import (
     FilePatch,
     UploadResult,
 )
+from app.services import categories as category_service
 from app.services import ingest, storage
 
 router = APIRouter(prefix="/api/files", tags=["files"])
+
+logger = logging.getLogger(__name__)
 
 # Accepted upload types and the extension used when storing them. The
 # original bytes are always stored untouched (HEIC included); conversion
@@ -265,6 +269,23 @@ async def get_file_content(
     )
 
 
+def _approve_proposal(session: AsyncSession, file_record: File, proposal: str) -> None:
+    """Add a classifier-proposed category to the table (same session).
+
+    The one-line description stored with the extraction is reused; a bare
+    PATCH on the proposal file approves it as-is.
+    """
+    data = file_record.extracted_data or {}
+    description = data.get("category_description") or ""
+    session.add(
+        Category(
+            name=proposal,
+            description=description or category_service.FALLBACK_DESCRIPTION,
+        )
+    )
+    logger.info("Approved proposed category %r for file %s", proposal, file_record.id)
+
+
 @router.patch("/{file_id}", response_model=FileOut)
 async def patch_file(
     file_id: uuid.UUID,
@@ -283,11 +304,32 @@ async def patch_file(
 
     settings = get_settings()
     updates = patch.model_dump(exclude_unset=True)
+
+    # Resolve category proposals. A needs_review file may carry a category
+    # the classifier proposed that is not in the categories table yet:
+    # PATCHing it with that same name approves the proposal (the category
+    # is added to the table and the file is filed under it), a PATCH
+    # without a category field approves it too, and choosing an existing
+    # category drops the proposal. Anything else is rejected.
+    known = {name for name, _ in await category_service.list_categories(session)}
+    proposal = file_record.category
+    if proposal and proposal not in known:
+        if "category" in updates:
+            if updates["category"] == proposal:
+                _approve_proposal(session, file_record, proposal)
+            elif updates["category"] not in known:
+                raise HTTPException(
+                    status_code=422, detail=f"Unknown category {updates['category']!r}"
+                )
+            # else: an existing category was chosen — proposal dropped.
+        elif file_record.status == FileStatus.NEEDS_REVIEW.value:
+            _approve_proposal(session, file_record, proposal)
+
     for field, value in updates.items():
         setattr(file_record, field, value)
 
-    # Validate the corrected category against CATEGORIES.
-    if file_record.category and file_record.category not in settings.category_list:
+    # Any remaining category must exist in the categories table.
+    if file_record.category and file_record.category not in known:
         raise HTTPException(status_code=422, detail=f"Unknown category {file_record.category!r}")
 
     # Move the file if it is not in its final location yet.

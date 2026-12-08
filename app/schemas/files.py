@@ -51,6 +51,20 @@ class FilePatch(BaseModel):
     document_date: date | None = None
 
 
+class CategoryOut(BaseModel):
+    """A category as returned by GET /api/categories."""
+
+    name: str
+    description: str
+
+
+class CategoryPatch(BaseModel):
+    """Body of PATCH /api/categories/{name}: rename and/or re-describe."""
+
+    name: str | None = Field(None, description="New name (lowercase, plural)")
+    description: str | None = None
+
+
 class FacetBucket(BaseModel):
     """One value of a facet, with a count."""
 
@@ -79,6 +93,9 @@ class ExtractionResult(BaseModel):
 
     category: str
     confidence: float = Field(ge=0.0, le=1.0)
+    # One-line description, only used when the model proposes a *new*
+    # category (i.e. one that is not in the categories table yet).
+    category_description: str | None = None
     merchant: str | None = None
     city: str | None = None
     address: str | None = None
@@ -89,6 +106,10 @@ class ExtractionResult(BaseModel):
     vat: Decimal | None = None
     payment_method: str | None = None
     summary: str | None = None
+    # Full verbatim text of the document (vision/OCR). Required in the
+    # JSON schema so images end up with a non-empty extracted_text and
+    # full-text search covers the line items.
+    transcription: str = ""
     tags: list[str] = Field(default_factory=list)
     language: str | None = None
 
@@ -104,3 +125,53 @@ class UploadResult(BaseModel):
     status: FileStatusLiteral
     created: bool
     file: FileOut
+
+
+class FileFilter(BaseModel):
+    """Optional filters shared by search, stats and the RAG chat."""
+
+    category: str | None = None
+    city: str | None = None
+    date_from: date | None = Field(None, alias="from")
+    date_to: date | None = Field(None, alias="to")
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class SearchHit(BaseModel):
+    """One grouped search result (best chunk per file)."""
+
+    file_id: uuid.UUID
+    filename: str
+    category: str | None = None
+    city: str | None = None
+    document_date: date | None = None
+    merchant: str | None = None
+    total_amount: Decimal | None = None
+    currency: str | None = None
+    chunk_index: int | None = None
+    snippet: str
+    score: float
+
+
+class SearchResults(BaseModel):
+    query: str
+    results: list[SearchHit]
+
+
+class StatsGroup(BaseModel):
+    """Count + summed amount for one group value."""
+
+    value: str
+    count: int
+    total_amount: Decimal | None = None
+
+
+class FileStats(BaseModel):
+    """Aggregates for GET /api/files/stats and the RAG context."""
+
+    overall_count: int
+    overall_total: Decimal | None = None
+    by_category: list[StatsGroup] = Field(default_factory=list)
+    by_city: list[StatsGroup] = Field(default_factory=list)
+    by_month: list[StatsGroup] = Field(default_factory=list)

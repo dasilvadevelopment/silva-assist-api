@@ -9,9 +9,10 @@ from functools import partial
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.routes import files, health, llm
+from app.api.routes import categories, files, health, llm
 from app.core.config import get_settings
 from app.core.database import async_session_factory, dispose_engine
+from app.services import categories as category_service
 from app.services import embeddings, ingest
 
 logger = logging.getLogger(__name__)
@@ -26,6 +27,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # downloads ~2 GB). A failure is logged loudly but does not crash the
     # API — indexing fails per-file with a clear error until it's fixed.
     await asyncio.to_thread(embeddings.init_embedder)
+
+    # Seed the categories table from the CATEGORIES setting (idempotent),
+    # so a fresh database gets the defaults and new names are picked up.
+    try:
+        async with async_session_factory() as session:
+            await category_service.ensure_seeded(session)
+    except Exception:
+        logger.exception(
+            "Could not seed categories (is the database reachable?) — "
+            "classification will fall back to the configured CATEGORIES"
+        )
 
     # The ingest queue is in-memory: re-enqueue anything left pending or
     # processing by an earlier run (oldest first).
@@ -69,6 +81,7 @@ app.add_middleware(
 app.include_router(health.router)
 app.include_router(llm.router)
 app.include_router(files.router)
+app.include_router(categories.router)
 
 
 @app.get("/")

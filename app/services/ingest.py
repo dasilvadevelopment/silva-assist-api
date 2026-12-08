@@ -24,7 +24,7 @@ from app.core.config import get_settings
 from app.core.llm import LLMUpstreamError, chat_completion
 from app.models.files import File, FileChunk, FileStatus
 from app.schemas.files import ExtractionResult
-from app.services import embeddings, extract, images, storage
+from app.services import categories, embeddings, extract, images, storage
 from app.services.chunking import build_searchable_text, chunk_text
 
 logger = logging.getLogger(__name__)
@@ -38,8 +38,10 @@ You analyse documents and photos (bills, receipts, invoices, manuals, \
 photos). Documents are mostly Dutch, sometimes English.
 
 Return ONLY a JSON object with these fields:
-- "category": one of {categories}
+- "category": the document's category — see the category rules below
 - "confidence": number between 0 and 1
+- "category_description": one-line description of the category, ONLY \
+when you propose a new category; otherwise null
 - "merchant": the business or person that issued the document, or null
 - "city": the city on the document, or null
 - "address": the full address if visible, or null
@@ -50,10 +52,23 @@ Return ONLY a JSON object with these fields:
 - "vat": the VAT amount as a number, or null
 - "payment_method": e.g. "pin", "cash", "ideal", or null
 - "summary": 1-2 sentences describing the document
+- "transcription": the FULL verbatim text of the document exactly as \
+printed — every line item, amount, date and address. Never summarise \
+it. Use "" when the document has no text.
 - "tags": array of at most 8 short lowercase tags
 - "language": the document's language code (e.g. "nl", "en")
 
-Rules:
+Existing categories:
+{categories}
+
+Category rules:
+- Reuse an existing category whenever one fits (e.g. a restaurant bill \
+belongs in "bills", a shop receipt in "receipts").
+- Only propose a NEW category when none of the existing ones fits: use \
+a lowercase, plural name (e.g. "wedding-invites") and describe it in \
+one line in "category_description".
+
+Other rules:
 - Only use what is visible in the document.
 - Use null for any field you are not sure about.
 - Never guess a city. If no city is visible, return null.
@@ -61,13 +76,14 @@ Rules:
 
 # JSON schema sent as response_format. Pydantic validates the response, so
 # this only needs to constrain the shape loosely (category stays a string;
-# the allowed-category check happens in validate_extraction against
-# CATEGORIES).
+# the allowed-category check happens in validate_extraction against the
+# categories table).
 CLASSIFY_JSON_SCHEMA = {
     "type": "object",
     "properties": {
         "category": {"type": "string"},
         "confidence": {"type": "number"},
+        "category_description": {"type": ["string", "null"]},
         "merchant": {"type": ["string", "null"]},
         "city": {"type": ["string", "null"]},
         "address": {"type": ["string", "null"]},
@@ -78,10 +94,11 @@ CLASSIFY_JSON_SCHEMA = {
         "vat": {"type": ["number", "null"]},
         "payment_method": {"type": ["string", "null"]},
         "summary": {"type": ["string", "null"]},
+        "transcription": {"type": "string"},
         "tags": {"type": "array", "items": {"type": "string"}},
         "language": {"type": ["string", "null"]},
     },
-    "required": ["category", "confidence"],
+    "required": ["category", "confidence", "transcription"],
 }
 
 
@@ -92,32 +109,57 @@ class IngestError(RuntimeError):
 def validate_extraction(raw: dict, categories: list[str]) -> ExtractionResult:
     """Validate the LLM's JSON against the extraction schema.
 
-    The category must be one of the configured CATEGORIES; an unknown
-    category is remapped to "other" (with a warning) rather than failing
-    the whole file.
+    ``categories`` is the current list of category names from the
+    database. A category that is not in the list is kept as a *proposal*
+    when the model also supplied a ``category_description`` (the caller
+    then files the file as ``needs_review``); unknown categories without
+    a description are remapped to "other" rather than failing the file.
     """
     try:
         result = ExtractionResult.model_validate(raw)
     except ValidationError as exc:
         raise IngestError(f"LLM extraction did not match the schema: {exc}") from exc
 
+    # Normalise so category names are safe directory names too.
+    normalized = storage.slugify(result.category)
+    if normalized:
+        result.category = normalized
+
     if result.category not in categories:
-        logger.warning("LLM returned unknown category %r; remapping to 'other'", result.category)
-        result.category = "other"
+        if result.category_description and result.category_description.strip():
+            logger.info("LLM proposed new category %r", result.category)
+        else:
+            logger.warning(
+                "LLM returned unknown category %r without a description; "
+                "remapping to 'other'",
+                result.category,
+            )
+            result.category = "other"
+    else:
+        # The description is only meaningful for proposals.
+        result.category_description = None
+
     result.tags = result.tags[:8]
     return result
 
 
 async def classify_with_retry(
-    text: str | None, image_bytes: bytes | None, mime_hint: str | None
+    text: str | None,
+    image_bytes: bytes | None,
+    mime_hint: str | None,
+    categories: dict[str, str] | None = None,
 ) -> dict:
     """Run the classification LLM call, retrying once on invalid JSON.
 
-    Any upstream failure raises ``IngestError`` immediately; the file then
-    fails with the error message and can be reprocessed later.
+    ``categories`` maps the current category names to their descriptions
+    (from the database); when omitted the configured CATEGORIES setting
+    is used. Any upstream failure raises ``IngestError`` immediately; the
+    file then fails with the error message and can be reprocessed later.
     """
     settings = get_settings()
-    messages = _build_classify_messages(text, image_bytes, mime_hint)
+    if categories is None:
+        categories = {name: "" for name in settings.category_list}
+    messages = _build_classify_messages(text, image_bytes, mime_hint, categories)
     last_error: Exception | None = None
 
     for attempt in (1, 2):
@@ -145,11 +187,18 @@ async def classify_with_retry(
 
 
 def _build_classify_messages(
-    text: str | None, image_bytes: bytes | None, mime_hint: str | None
+    text: str | None,
+    image_bytes: bytes | None,
+    mime_hint: str | None,
+    categories: dict[str, str],
 ) -> list[dict]:
     """Build the chat messages for classification (text and/or image)."""
     settings = get_settings()
-    system = CLASSIFY_SYSTEM_PROMPT.format(categories=", ".join(settings.category_list))
+    listing = "\n".join(
+        f"- {name}: {description}" if description else f"- {name}"
+        for name, description in categories.items()
+    )
+    system = CLASSIFY_SYSTEM_PROMPT.format(categories=listing)
 
     user_content: str | list
     if image_bytes is not None and settings.llm_vision_enabled:
@@ -326,7 +375,7 @@ async def process_file(session_factory: async_sessionmaker[AsyncSession], file_i
 async def _run_pipeline(session_factory: async_sessionmaker[AsyncSession], file_id: str) -> None:
     settings = get_settings()
 
-    # 1. Load the record and its bytes.
+    # 1. Load the record and its bytes, plus the live category list.
     async with session_factory() as session:
         file_record = await session.get(File, file_id)
         if file_record is None:
@@ -335,6 +384,11 @@ async def _run_pipeline(session_factory: async_sessionmaker[AsyncSession], file_
         storage_root = settings.storage_path
         data = await asyncio.to_thread(source_path.read_bytes)
         mime_type = file_record.mime_type
+        known_categories = await categories.category_map(session)
+        if not known_categories:
+            # Database unreachable or empty table: fall back to the
+            # configured list so classification can still run.
+            known_categories = {name: "" for name in settings.category_list}
         logger.info(
             "Ingest %s: processing %s (%d bytes)", file_id, file_record.original_filename, len(data)
         )
@@ -371,21 +425,27 @@ async def _run_pipeline(session_factory: async_sessionmaker[AsyncSession], file_
             raise IngestError("OCR produced no text (is Tesseract installed?)")
         image_bytes = None
 
-    # 3. Classify and extract structured data (one LLM call).
-    raw = await classify_with_retry(text, image_bytes, mime_type)
-    extraction = validate_extraction(raw, settings.category_list)
+    # 3. Classify and extract structured data (one LLM call). The model
+    # sees the live category list and may reuse or propose categories.
+    raw = await classify_with_retry(text, image_bytes, mime_type, known_categories)
+    extraction = validate_extraction(raw, list(known_categories))
+    is_proposal = extraction.category not in known_categories
     logger.info(
-        "Ingest %s: classified as %s (confidence %.2f, city=%r, merchant=%r)",
+        "Ingest %s: classified as %s (confidence %.2f, city=%r, merchant=%r%s)",
         file_id,
         extraction.category,
         extraction.confidence,
         extraction.city,
         extraction.merchant,
+        " — PROPOSED NEW CATEGORY" if is_proposal else "",
     )
 
-    # 4. Organise: move out of _inbox unless confidence is too low.
-    needs_review = extraction.confidence < settings.classify_min_confidence
-    extracted_text = text or ""
+    # 4. Organise: move out of _inbox unless confidence is too low or the
+    # model proposed a new category (a human has to approve that first).
+    needs_review = is_proposal or extraction.confidence < settings.classify_min_confidence
+    # Images have no text layer: the model's verbatim transcription is the
+    # extracted text, so full-text search also covers the line items.
+    extracted_text = (text or "").strip() or (extraction.transcription or "").strip()
     searchable = build_searchable_text(extraction, extracted_text)
 
     async with session_factory() as session:
@@ -406,12 +466,12 @@ async def _run_pipeline(session_factory: async_sessionmaker[AsyncSession], file_
         if needs_review:
             # Keep the file in _inbox, but it still gets indexed below so
             # it is searchable while waiting for a human to correct it.
-            logger.info(
-                "Ingest %s: confidence %.2f < %.2f, keeping in _inbox for review",
-                file_id,
-                extraction.confidence,
-                settings.classify_min_confidence,
+            reason = (
+                f"proposed new category {extraction.category!r}"
+                if is_proposal
+                else f"confidence {extraction.confidence:.2f} < {settings.classify_min_confidence:.2f}"
             )
+            logger.info("Ingest %s: %s — keeping in _inbox for review", file_id, reason)
         else:
             target_dir = storage.build_target_dir(
                 storage_root, extraction.category, extraction.city

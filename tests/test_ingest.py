@@ -48,6 +48,34 @@ class TestValidateExtraction:
         result = ingest.validate_extraction(_valid_payload(category="groceries"), CATEGORIES)
         assert result.category == "other"
 
+    def test_proposed_category_with_description_is_kept(self) -> None:
+        """A new category *with* a description is a proposal, not an error."""
+        result = ingest.validate_extraction(
+            _valid_payload(
+                category="wedding-invites",
+                category_description="Wedding invitations and cards",
+            ),
+            CATEGORIES,
+        )
+        assert result.category == "wedding-invites"
+        assert result.category_description == "Wedding invitations and cards"
+
+    def test_proposed_category_name_is_slugified(self) -> None:
+        result = ingest.validate_extraction(
+            _valid_payload(category="Wedding Invites", category_description="Cards"),
+            CATEGORIES,
+        )
+        assert result.category == "wedding-invites"
+
+    def test_known_category_loses_its_description(self) -> None:
+        """The description is only meaningful for proposals."""
+        result = ingest.validate_extraction(
+            _valid_payload(category="receipts", category_description="Shop receipts"),
+            CATEGORIES,
+        )
+        assert result.category == "receipts"
+        assert result.category_description is None
+
     def test_missing_required_field_raises(self) -> None:
         payload = _valid_payload()
         del payload["confidence"]

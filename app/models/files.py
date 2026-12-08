@@ -34,6 +34,19 @@ class Base(DeclarativeBase):
     """Declarative base for all models."""
 
 
+class Category(Base):
+    """A document category the classifier may assign.
+
+    Seeded from the ``CATEGORIES`` setting at startup; the user can add,
+    rename and remove categories through ``/api/categories``.
+    """
+
+    __tablename__ = "categories"
+
+    name: Mapped[str] = mapped_column(String(64), primary_key=True)
+    description: Mapped[str] = mapped_column(Text, default="")
+
+
 class FileStatus(str, enum.Enum):
     """Lifecycle of an ingested file."""
 
