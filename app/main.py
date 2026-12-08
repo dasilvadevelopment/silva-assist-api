@@ -1,18 +1,58 @@
 """Application entrypoint for the Silva Assist API."""
 
+import asyncio
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from functools import partial
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.routes import health, llm
+from app.api.routes import files, health, llm
 from app.core.config import get_settings
+from app.core.database import async_session_factory, dispose_engine
+from app.services import embeddings, ingest
+
+logger = logging.getLogger(__name__)
 
 settings = get_settings()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """Startup/shutdown: embeddings, ingest worker and DB pool."""
+    # Load the embedding model once, in a threadpool (the first run
+    # downloads ~2 GB). A failure is logged loudly but does not crash the
+    # API — indexing fails per-file with a clear error until it's fixed.
+    await asyncio.to_thread(embeddings.init_embedder)
+
+    # The ingest queue is in-memory: re-enqueue anything left pending or
+    # processing by an earlier run (oldest first).
+    try:
+        await ingest.recover_pending(async_session_factory)
+    except Exception:
+        logger.exception(
+            "Could not recover unfinished files (is the database reachable?) — "
+            "pending files will stay pending until the next restart or reprocess"
+        )
+
+    # One worker, concurrency 1: the LLM server handles a single request
+    # at a time (-np 1), so files are processed strictly sequentially.
+    ingest.queue.start(partial(ingest.process_file, async_session_factory))
+
+    yield
+
+    await ingest.queue.stop()
+    await dispose_engine()
+
 
 app = FastAPI(
     title=settings.app_name,
     description="Backend API for Silva Assist.",
     version="0.1.0",
     debug=settings.debug,
+    lifespan=lifespan,
 )
 
 # Allow the frontend (e.g. the Expo web target running in a browser) to
@@ -28,6 +68,7 @@ app.add_middleware(
 
 app.include_router(health.router)
 app.include_router(llm.router)
+app.include_router(files.router)
 
 
 @app.get("/")

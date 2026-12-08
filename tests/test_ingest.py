@@ -1,0 +1,132 @@
+"""Unit tests for the ingestion pipeline logic (no DB, no network).
+
+The LLM call is mocked; these cover schema validation, the retry-once
+behaviour on invalid JSON, and the queue itself.
+"""
+
+from decimal import Decimal
+import json
+
+import pytest
+
+from app.services import ingest
+
+
+def _valid_payload(**overrides) -> dict:
+    payload = {
+        "category": "receipts",
+        "confidence": 0.9,
+        "merchant": "Albert Heijn",
+        "city": "Amsterdam",
+        "address": None,
+        "document_date": "2026-12-01",
+        "total_amount": 47.5,
+        "currency": "EUR",
+        "line_items": [{"name": "Melk", "qty": 2, "price": 1.79}],
+        "vat": 8.05,
+        "payment_method": "pin",
+        "summary": "Boodschappen bij Albert Heijn.",
+        "tags": ["boodschappen", "etenswaren"],
+        "language": "nl",
+    }
+    payload.update(overrides)
+    return payload
+
+
+CATEGORIES = ["bills", "receipts", "invoices", "documents", "manuals", "photos", "other"]
+
+
+class TestValidateExtraction:
+    def test_valid_payload(self) -> None:
+        result = ingest.validate_extraction(_valid_payload(), CATEGORIES)
+        assert result.category == "receipts"
+        assert result.merchant == "Albert Heijn"
+        assert result.total_amount == Decimal("47.5")
+        assert result.document_date.isoformat() == "2026-12-01"
+
+    def test_unknown_category_becomes_other(self) -> None:
+        result = ingest.validate_extraction(_valid_payload(category="groceries"), CATEGORIES)
+        assert result.category == "other"
+
+    def test_missing_required_field_raises(self) -> None:
+        payload = _valid_payload()
+        del payload["confidence"]
+        with pytest.raises(ingest.IngestError):
+            ingest.validate_extraction(payload, CATEGORIES)
+
+    def test_confidence_out_of_range_raises(self) -> None:
+        with pytest.raises(ingest.IngestError):
+            ingest.validate_extraction(_valid_payload(confidence=1.5), CATEGORIES)
+
+    def test_tags_capped_at_eight(self) -> None:
+        payload = _valid_payload(tags=[f"tag{i}" for i in range(20)])
+        result = ingest.validate_extraction(payload, CATEGORIES)
+        assert len(result.tags) == 8
+
+
+class TestClassifyWithRetry:
+    @pytest.fixture(autouse=True)
+    def _mock_chat(self, monkeypatch: pytest.MonkeyPatch):
+        """Replace chat_completion with a scripted responder."""
+        self.calls: list[dict] = []
+        self.responses: list[str | Exception] = []
+
+        async def fake_chat(messages, *, model, response_format=None):
+            self.calls.append({"model": model, "messages": messages})
+            response = self.responses.pop(0)
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+        monkeypatch.setattr(ingest, "chat_completion", fake_chat)
+
+    async def test_success_first_attempt(self) -> None:
+        self.responses = [json.dumps(_valid_payload())]
+        raw = await ingest.classify_with_retry("text", None, None)
+        assert raw["category"] == "receipts"
+        assert len(self.calls) == 1
+
+    async def test_invalid_json_retried_once_then_succeeds(self) -> None:
+        self.responses = ["not json", json.dumps(_valid_payload())]
+        raw = await ingest.classify_with_retry("text", None, None)
+        assert raw["category"] == "receipts"
+        assert len(self.calls) == 2
+
+    async def test_invalid_json_twice_fails(self) -> None:
+        self.responses = ["not json", "also not json"]
+        with pytest.raises(ingest.IngestError, match="invalid JSON twice"):
+            await ingest.classify_with_retry("text", None, None)
+        assert len(self.calls) == 2  # exactly one retry
+
+    async def test_upstream_error_is_not_retried(self) -> None:
+        from app.core.llm import LLMUpstreamError
+
+        self.responses = [LLMUpstreamError("server down")]
+        with pytest.raises(ingest.IngestError, match="server down"):
+            await ingest.classify_with_retry("text", None, None)
+        assert len(self.calls) == 1
+
+
+class TestIngestQueue:
+    async def test_processes_in_fifo_order(self) -> None:
+        queue = ingest.IngestQueue()
+        processed: list[str] = []
+
+        async def handler(file_id: str) -> None:
+            processed.append(file_id)
+
+        queue.start(handler)
+        for file_id in ("a", "b", "c"):
+            queue.enqueue(file_id)
+        await queue.drain()
+        await queue.stop()
+
+        assert processed == ["a", "b", "c"]
+
+    async def test_reset_drops_queued_items(self) -> None:
+        queue = ingest.IngestQueue()
+        queue.enqueue("x")
+        queue.enqueue("y")
+        assert queue.pending_count == 2
+        queue.reset()
+        assert queue.pending_count == 0

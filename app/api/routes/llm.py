@@ -9,6 +9,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.core.config import get_settings
+from app.core.llm import client_headers, upstream_url
 
 router = APIRouter(prefix="/api/llm", tags=["llm"])
 
@@ -37,19 +38,6 @@ class LLMModelsResponse(BaseModel):
     default: str
 
 
-def _upstream_url(path: str) -> str:
-    """Build a full URL for a path on the LLM server (e.g. ``/models``)."""
-    return f"{get_settings().llm_base_url}{path}"
-
-
-def _client_headers() -> dict[str, str]:
-    """Headers for requests to the upstream LLM server."""
-    headers: dict[str, str] = {}
-    if get_settings().llm_api_key:
-        headers["Authorization"] = f"Bearer {get_settings().llm_api_key}"
-    return headers
-
-
 @router.get("/models", response_model=LLMModelsResponse)
 async def list_models() -> LLMModelsResponse:
     """List the models available on the LLM server.
@@ -60,7 +48,7 @@ async def list_models() -> LLMModelsResponse:
     settings = get_settings()
     try:
         async with httpx.AsyncClient(timeout=settings.llm_timeout) as client:
-            response = await client.get(_upstream_url("/models"), headers=_client_headers())
+            response = await client.get(upstream_url("/models"), headers=client_headers())
         response.raise_for_status()
     except httpx.HTTPStatusError as exc:
         raise HTTPException(
@@ -94,11 +82,11 @@ async def chat(request: LLMChatRequest) -> StreamingResponse:
     if request.system_prompt:
         messages.insert(0, {"role": "system", "content": request.system_prompt})
 
-    client = httpx.AsyncClient(timeout=settings.llm_timeout, headers=_client_headers())
+    client = httpx.AsyncClient(timeout=settings.llm_timeout, headers=client_headers())
     try:
         upstream_request = client.build_request(
             "POST",
-            _upstream_url("/chat/completions"),
+            upstream_url("/chat/completions"),
             json={"model": request.model, "messages": messages, "stream": True},
         )
         upstream = await client.send(upstream_request, stream=True)

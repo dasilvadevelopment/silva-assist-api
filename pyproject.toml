@@ -11,11 +11,29 @@ dependencies = [
     # Runtime dependency: the /api/llm routes stream from the LLM server
     # through httpx.AsyncClient (also used by FastAPI's TestClient in dev).
     "httpx>=0.27.0",
+    # File upload (multipart) support.
+    "python-multipart>=0.0.9",
+    # Async PostgreSQL access + migrations.
+    "sqlalchemy[asyncio]>=2.0.30",
+    "asyncpg>=0.29.0",
+    "alembic>=1.13.0",
+    # vector(1024) column type for the RAG embeddings.
+    "pgvector>=0.2.5",
+    # Embeddings for RAG (CPU, multilingual e5-large).
+    "fastembed>=0.3.0",
+    # PDF text extraction + rasterising scanned pages.
+    "pymupdf>=1.24.0",
+    # Image handling: resize phone photos for vision, HEIC support.
+    "pillow>=10.3.0",
+    "pillow-heif>=0.16.0",
+    # OCR fallback when no vision model is configured.
+    "pytesseract>=0.3.10",
 ]
 
 [dependency-groups]
 dev = [
     "pytest>=8.3.0",
+    "pytest-asyncio>=0.23.0",
 ]
 
 [build-system]
@@ -27,3 +45,5 @@ packages = ["app"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
