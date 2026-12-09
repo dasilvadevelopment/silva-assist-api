@@ -32,6 +32,40 @@ uv run uvicorn app.main:app --reload
 On first startup the API also downloads the embedding model
 (`intfloat/multilingual-e5-large`, ~2 GB) used for RAG search.
 
+## Development with the app (phone over Tailscale)
+
+The Expo app (`../silva-assist-ui`) reaches the API over Tailscale, so
+run the API bound to all interfaces:
+
+```bash
+uv run uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+```
+
+Windows Firewall: allow TCP 8000 **only from the Tailscale range**
+(`100.64.0.0/10` is the carrier-grade NAT range Tailscale uses), so the
+port stays closed on the LAN:
+
+```powershell
+netsh advfirewall firewall add rule name="Silva Assist API (Tailscale)" dir=in action=allow protocol=TCP localport=8000 remoteip=100.64.0.0/10
+```
+
+The app reads its API base URL from `EXPO_PUBLIC_API_URL` in its local
+`.env` (see the UI repo's `.env.example`). In development it points at
+this laptop's Tailscale MagicDNS name:
+
+```
+EXPO_PUBLIC_API_URL=http://acer-predator.taile3e54e.ts.net:8000
+```
+
+When the API moves to the server (an LXC behind Tailscale Serve), only
+that variable changes — e.g. `https://silva.<tailnet>.ts.net`. Nothing
+in the app hardcodes a scheme or host.
+
+Storage maintenance: `uv run python -m scripts.check_storage` compares
+`STORAGE_ROOT` on disk with the `files` table and reports orphan files
+(on disk, no DB row) and DB rows whose file is missing; add
+`--delete-orphans` to remove the orphans.
+
 ## File upload & ingestion
 
 Upload documents or photos to `POST /api/files` (multipart). The API

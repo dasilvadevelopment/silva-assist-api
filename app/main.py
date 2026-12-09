@@ -91,9 +91,11 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Allow the frontend (e.g. the Expo web target running in a browser) to
-# call the API cross-origin during development. Tighten `allow_origins`
-# to the real production origins before deploying.
+# Allow the frontend to call the API cross-origin during development:
+# the Expo web dev server (http://localhost:8081, or 8090) and Expo Go
+# clients (exp:// — the OS layer does not enforce CORS, but keeping the
+# middleware permissive avoids surprises on web). Tighten
+# `allow_origins` to the real production origins before deploying.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
