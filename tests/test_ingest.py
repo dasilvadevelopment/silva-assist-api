@@ -28,6 +28,7 @@ def _valid_payload(**overrides) -> dict:
         "summary": "Boodschappen bij Albert Heijn.",
         "tags": ["boodschappen", "etenswaren"],
         "language": "nl",
+        "transcription": "Albert Heijn\nMelk 2 1.79 3.58\nTotaal 47.50",
     }
     payload.update(overrides)
     return payload
@@ -82,6 +83,17 @@ class TestValidateExtraction:
         with pytest.raises(ingest.IngestError):
             ingest.validate_extraction(payload, CATEGORIES)
 
+    def test_missing_transcription_raises(self) -> None:
+        """``transcription`` is required so images always yield searchable text."""
+        payload = _valid_payload()
+        del payload["transcription"]
+        with pytest.raises(ingest.IngestError):
+            ingest.validate_extraction(payload, CATEGORIES)
+
+    def test_transcription_is_required_in_the_json_schema(self) -> None:
+        """The JSON schema sent to the LLM lists transcription as required."""
+        assert "transcription" in ingest.CLASSIFY_JSON_SCHEMA["required"]
+
     def test_confidence_out_of_range_raises(self) -> None:
         with pytest.raises(ingest.IngestError):
             ingest.validate_extraction(_valid_payload(confidence=1.5), CATEGORIES)
@@ -90,6 +102,28 @@ class TestValidateExtraction:
         payload = _valid_payload(tags=[f"tag{i}" for i in range(20)])
         result = ingest.validate_extraction(payload, CATEGORIES)
         assert len(result.tags) == 8
+
+
+class TestResolveExtractedText:
+    """``extracted_text`` prefers the file's text layer and falls back to
+    the model's verbatim transcription (images have no text layer)."""
+
+    def test_pdf_text_layer_wins(self) -> None:
+        extraction = ingest.validate_extraction(
+            _valid_payload(transcription="ignored"), CATEGORIES
+        )
+        assert ingest.resolve_extracted_text("  PDF text  ", extraction) == "PDF text"
+
+    def test_falls_back_to_transcription(self) -> None:
+        extraction = ingest.validate_extraction(
+            _valid_payload(transcription="Melk 2 1.79\nBieren 3 3.50"), CATEGORIES
+        )
+        assert ingest.resolve_extracted_text(None, extraction).startswith("Melk")
+        assert ingest.resolve_extracted_text("   ", extraction).startswith("Melk")
+
+    def test_both_empty(self) -> None:
+        extraction = ingest.validate_extraction(_valid_payload(transcription=""), CATEGORIES)
+        assert ingest.resolve_extracted_text(None, extraction) == ""
 
 
 class TestClassifyWithRetry:
@@ -133,6 +167,18 @@ class TestClassifyWithRetry:
         with pytest.raises(ingest.IngestError, match="server down"):
             await ingest.classify_with_retry("text", None, None)
         assert len(self.calls) == 1
+
+    async def test_live_category_map_is_sent_in_the_prompt(self) -> None:
+        """The DB-backed category list (name → description) reaches the prompt."""
+        self.responses = [json.dumps(_valid_payload())]
+        await ingest.classify_with_retry(
+            "text",
+            None,
+            None,
+            {"wedding-invites": "Wedding invitations and cards"},
+        )
+        system = self.calls[0]["messages"][0]["content"]
+        assert "- wedding-invites: Wedding invitations and cards" in system
 
 
 class TestIngestQueue:

@@ -18,6 +18,7 @@ def _extraction(**overrides) -> ExtractionResult:
         "currency": "EUR",
         "tags": ["boodschappen"],
         "summary": "Boodschappen bij Albert Heijn.",
+        "transcription": "Melk Brood Bieren",
     }
     data.update(overrides)
     return ExtractionResult.model_validate(data)

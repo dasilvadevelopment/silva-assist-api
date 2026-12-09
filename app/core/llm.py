@@ -4,12 +4,15 @@ Used by both the ``/api/llm`` proxy routes and the ingestion pipeline, so
 upstream URL construction, headers and client creation live in one place.
 """
 
+import logging
 from collections.abc import Sequence
 from typing import Any
 
 import httpx
 
 from app.core.config import get_settings
+
+logger = logging.getLogger(__name__)
 
 
 class LLMUpstreamError(RuntimeError):
@@ -53,9 +56,18 @@ async def chat_completion(
     if response_format is not None:
         payload["response_format"] = response_format
 
+    url = upstream_url("/chat/completions")
+    logger.info("LLM chat request: model=%r url=%s", model, url)
     try:
         async with build_client() as client:
-            response = await client.post(upstream_url("/chat/completions"), json=payload)
+            response = await client.post(url, json=payload)
+            if response.status_code == 404:
+                # llama-swap returns 404 for model names it does not know.
+                raise LLMUpstreamError(
+                    f"LLM server does not know model {model!r} (404 from {url}). "
+                    "Check the ids returned by GET /v1/models and fix "
+                    "LLM_DEFAULT_MODEL / LLM_EXTRACTION_MODEL."
+                )
             response.raise_for_status()
             data = response.json()
         content = data["choices"][0]["message"]["content"]
@@ -67,3 +79,21 @@ async def chat_completion(
     if not isinstance(content, str):
         raise LLMUpstreamError("LLM server returned a non-string message content")
     return content
+
+
+async def list_upstream_models(timeout: float = 10.0) -> list[str]:
+    """The model ids the LLM server currently offers (GET /v1/models).
+
+    Used by the startup check in ``app.main`` to warn early — instead of
+    404-ing every chat/extraction request — when a configured model is
+    not offered by the server.
+    """
+    url = upstream_url("/models")
+    async with build_client(timeout=timeout) as client:
+        response = await client.get(url)
+        response.raise_for_status()
+    return [
+        entry["id"]
+        for entry in response.json().get("data", [])
+        if isinstance(entry, dict) and "id" in entry
+    ]

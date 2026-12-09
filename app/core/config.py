@@ -24,8 +24,11 @@ class Settings(BaseSettings):
     api_v1_prefix: str = "/api/v1"
 
     # Local LLM server (OpenAI-compatible), proxied by the /api/llm routes.
+    # Model ids must match what the server offers (GET /v1/models);
+    # llama-swap returns 404 for unknown names. The dev server currently
+    # serves "qwen4" (vision, loaded) and "qwen27".
     llm_base_url: str = "http://100.108.35.113:8080/v1"
-    llm_default_model: str = "qwen3.8 27b"
+    llm_default_model: str = "qwen4"
     # Optional; only needed when the LLM server requires an API key.
     llm_api_key: str | None = None
     # Per-request timeout in seconds (also the max gap between stream chunks).

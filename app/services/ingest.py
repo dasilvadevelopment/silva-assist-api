@@ -53,8 +53,9 @@ when you propose a new category; otherwise null
 - "payment_method": e.g. "pin", "cash", "ideal", or null
 - "summary": 1-2 sentences describing the document
 - "transcription": the FULL verbatim text of the document exactly as \
-printed — every line item, amount, date and address. Never summarise \
-it. Use "" when the document has no text.
+printed — every line item, amount, date and address, one per line. \
+Never summarise it and NEVER leave it empty when the document shows \
+any text; use "" only for photos without any visible text.
 - "tags": array of at most 8 short lowercase tags
 - "language": the document's language code (e.g. "nl", "en")
 
@@ -141,6 +142,17 @@ def validate_extraction(raw: dict, categories: list[str]) -> ExtractionResult:
 
     result.tags = result.tags[:8]
     return result
+
+
+def resolve_extracted_text(text: str | None, extraction: ExtractionResult) -> str:
+    """The text stored in ``files.extracted_text``.
+
+    PDF/txt files keep their extracted text layer; images have none, so
+    the model's verbatim transcription is used instead (``transcription``
+    is a required field, so a document with visible text always yields
+    something searchable).
+    """
+    return (text or "").strip() or (extraction.transcription or "").strip()
 
 
 async def classify_with_retry(
@@ -445,7 +457,7 @@ async def _run_pipeline(session_factory: async_sessionmaker[AsyncSession], file_
     needs_review = is_proposal or extraction.confidence < settings.classify_min_confidence
     # Images have no text layer: the model's verbatim transcription is the
     # extracted text, so full-text search also covers the line items.
-    extracted_text = (text or "").strip() or (extraction.transcription or "").strip()
+    extracted_text = resolve_extracted_text(text, extraction)
     searchable = build_searchable_text(extraction, extracted_text)
 
     async with session_factory() as session:
@@ -535,8 +547,10 @@ async def reindex_file(session_factory: async_sessionmaker[AsyncSession], file_i
         if file_record is None:
             return
         # Merge the (possibly corrected) row fields into the stored
-        # extraction so the index reflects user edits.
+        # extraction so the index reflects user edits. Rows ingested
+        # before ``transcription`` became required may lack it.
         merged = dict(file_record.extracted_data or {})
+        merged.setdefault("transcription", "")
         if file_record.category:
             merged["category"] = file_record.category
         if file_record.location_city:

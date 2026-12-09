@@ -339,6 +339,7 @@ async def patch_file(
         if "category" in updates:
             if updates["category"] == proposal:
                 _approve_proposal(session, file_record, proposal)
+                known.add(proposal)
             elif updates["category"] not in known:
                 raise HTTPException(
                     status_code=422, detail=f"Unknown category {updates['category']!r}"
@@ -346,11 +347,14 @@ async def patch_file(
             # else: an existing category was chosen — proposal dropped.
         elif file_record.status == FileStatus.NEEDS_REVIEW.value:
             _approve_proposal(session, file_record, proposal)
+            known.add(proposal)
 
     for field, value in updates.items():
         setattr(file_record, field, value)
 
-    # Any remaining category must exist in the categories table.
+    # Any remaining category must exist in the categories table. (The
+    # approval branches above add the proposal to ``known`` so this check
+    # does not reject a category that was just approved.)
     if file_record.category and file_record.category not in known:
         raise HTTPException(status_code=422, detail=f"Unknown category {file_record.category!r}")
 

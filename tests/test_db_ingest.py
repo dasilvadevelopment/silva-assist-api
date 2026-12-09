@@ -13,7 +13,8 @@ from datetime import datetime, timezone
 
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.engine import url as urlmake
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import get_settings
@@ -23,6 +24,41 @@ from app.models.files import Base, File, FileStatus
 from app.services import ingest
 
 DATABASE_URL = get_settings().database_url
+
+# Tests run against a *separate* database (silva_test) on the same compose
+# Postgres — never the dev database from DATABASE_URL, whose real data the
+# fixtures would otherwise truncate. silva_test is created automatically on
+# first use (see _ensure_test_database).
+TEST_DATABASE = "silva_test"
+
+
+def _database_url(database: str) -> str:
+    """DATABASE_URL pointed at ``database`` (same host and credentials)."""
+    parsed = urlmake.make_url(DATABASE_URL)
+    # SQLAlchemy 2.x: URL objects are immutable; set() returns a copy.
+    return parsed.set(database=database).render_as_string(hide_password=False)
+
+
+async def _ensure_test_database() -> None:
+    """Create the ``silva_test`` database on the server, if missing.
+
+    Connects to the configured database with AUTOCOMMIT isolation —
+    ``CREATE DATABASE`` cannot run inside a transaction — but never reads
+    or writes any of its data.
+    """
+    engine = create_async_engine(DATABASE_URL, isolation_level="AUTOCOMMIT")
+    try:
+        async with engine.connect() as conn:
+            exists = (
+                await conn.execute(
+                    text("SELECT 1 FROM pg_database WHERE datname = :name"),
+                    {"name": TEST_DATABASE},
+                )
+            ).scalar()
+            if not exists:
+                await conn.execute(text(f'CREATE DATABASE "{TEST_DATABASE}"'))
+    finally:
+        await engine.dispose()
 
 
 def _db_host_port() -> tuple[str, int]:
@@ -65,10 +101,14 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture
 async def session_factory():
-    """Fresh engine + schema for one test; dropped afterwards."""
-    from sqlalchemy import text
+    """Fresh engine + schema on the *test* database for one test.
 
-    engine = create_async_engine(DATABASE_URL)
+    Runs against ``silva_test`` (created on demand) — never the dev
+    database — and drops the schema afterwards so every test starts
+    with empty tables.
+    """
+    await _ensure_test_database()
+    engine = create_async_engine(_database_url(TEST_DATABASE))
     async with engine.begin() as conn:
         # The vector extension is needed for the embedding column; the
         # compose user is a superuser so this is allowed.
@@ -81,16 +121,10 @@ async def session_factory():
         yield factory
     finally:
         ingest.queue.reset()
+        # silva_test only ever holds test data: drop the tables this
+        # fixture created so the next test starts clean.
         async with engine.begin() as conn:
-            # Clean up test data but keep the schema Alembic created;
-            # only drop tables this fixture itself created.
-            exists = (
-                await conn.execute(text("SELECT to_regclass('public.files')"))
-            ).scalar()
-            if exists:
-                await conn.execute(text("TRUNCATE files, file_chunks CASCADE"))
-            else:
-                await conn.run_sync(Base.metadata.drop_all)
+            await conn.run_sync(Base.metadata.drop_all)
         await engine.dispose()
 
 

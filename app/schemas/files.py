@@ -106,10 +106,13 @@ class ExtractionResult(BaseModel):
     vat: Decimal | None = None
     payment_method: str | None = None
     summary: str | None = None
-    # Full verbatim text of the document (vision/OCR). Required in the
-    # JSON schema so images end up with a non-empty extracted_text and
-    # full-text search covers the line items.
-    transcription: str = ""
+    # Full verbatim text of the document (vision/OCR). Required: the JSON
+    # schema sent to the LLM lists it among the required fields, so images
+    # end up with a non-empty extracted_text and full-text search covers
+    # the line items.
+    transcription: str = Field(
+        description="Full verbatim text of the document, exactly as printed"
+    )
     tags: list[str] = Field(default_factory=list)
     language: str | None = None
 
