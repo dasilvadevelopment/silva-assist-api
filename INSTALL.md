@@ -819,8 +819,8 @@ pvesm list local --content backup | grep vzdump-lxc-119
 
 Every 5 minutes chupapi checks that the API answers, that last night's
 database dump exists and (once section 12 is done) that the off-site backup
-ran. Alerts go to the same ntfy topic as the ZFS alerts (from
-`/etc/zfs/zed.d/zed.rc`): once when something breaks, every 6 hours while it
+ran. Alerts go through chupapi's `/usr/local/bin/notify` helper (same ntfy
+topic as ZFS/SMART; problems at priority 4, recoveries at 3): once when something breaks, every 6 hours while it
 stays broken, and once when it recovers. (Script also in the API repo:
 `scripts/chupapi/silva-healthcheck.sh`.)
 
@@ -828,7 +828,7 @@ stays broken, and once when it recovers. (Script also in the API repo:
 cat > /usr/local/sbin/silva-healthcheck <<'EOF'
 #!/bin/sh
 # Silva health check for chupapi (root, systemd timer every 5 minutes).
-# Alerts via the ntfy topic from ZED (/etc/zfs/zed.d/zed.rc): once when a
+# Alerts via chupapi's /usr/local/bin/notify helper: once when a
 # check starts failing, again every 6 hours while it keeps failing, and a
 # "recovered" message when it passes again.
 set -u
@@ -839,20 +839,12 @@ OFFSITE_STAMP=/var/lib/silva-offsite/last-success
 STATE=/var/lib/silva-healthcheck
 REPEAT=21600   # seconds between repeated alerts
 
-. /etc/zfs/zed.d/zed.rc
 mkdir -p "$STATE"
 now=$(date +%s)
 
-notify() { # title, message, priority, tags
-  [ -n "${ZED_NTFY_TOPIC:-}" ] || return 0
-  if [ -n "${ZED_NTFY_ACCESS_TOKEN:-}" ]; then
-    curl -fsS -m 20 -H "Authorization: Bearer $ZED_NTFY_ACCESS_TOKEN" \
-      -H "Title: $1" -H "Priority: $3" -H "Tags: $4" -d "$2" \
-      "${ZED_NTFY_URL:-https://ntfy.sh}/$ZED_NTFY_TOPIC" >/dev/null
-  else
-    curl -fsS -m 20 -H "Title: $1" -H "Priority: $3" -H "Tags: $4" -d "$2" \
-      "${ZED_NTFY_URL:-https://ntfy.sh}/$ZED_NTFY_TOPIC" >/dev/null
-  fi
+notify() { # title, message, priority (high|default), tags
+  case "$3" in high) p=4 ;; *) p=3 ;; esac
+  printf '%s\n' "$2" | /usr/local/bin/notify -t "$1" -p "$p" -g "$4"
 }
 
 # check NAME OK MESSAGE
