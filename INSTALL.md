@@ -1,0 +1,829 @@
+# Running Silva on its own LXC (hooyah)
+
+This moves the API from the laptop to **CT 119 `silva`** on the Proxmox
+node **hooyah** (the Dell, 192.168.0.10): an unprivileged Debian 13
+container with Docker Compose (API + PostgreSQL/pgvector) and Tailscale
+Serve publishing it as **https://silva.taile3e54e.ts.net** (tailnet only,
+no port forwarding). The uploaded files stay on chupapi's ZFS mirror
+`datapool/silva`, shared to hooyah over NFS. That keeps chupapi's RAM for
+the LLM.
+
+```
+phone / laptop ──tailnet──► silva (CT 119 on hooyah)
+                            ├─ tailscale serve :443 → 127.0.0.1:8000
+                            ├─ docker: api  (uvicorn, e5 + whisper + Piper on CPU)
+                            │          db   (pgvector/pg17, volume on the CT rootfs, hooyah local-lvm)
+                            ├─ /data/files   ← NFS chupapi:/datapool/silva/files
+                            ├─ /data/backups ← NFS chupapi:/datapool/silva/backups
+                            └─ /data/deploy  = hooyah:/var/lib/silva-deploy (snapshot requests)
+            ──► VM 116 llama-swap  http://100.108.35.113:8080/v1  (qwen4)
+            ──► SearXNG, Nextcloud (CalDAV), ntfy.sh (push)
+```
+
+Updates deploy automatically: every push to the `development` branch is
+tested on GitHub and then deployed by a runner inside the container, with
+a snapshot first (sections 4 and 8).
+
+Where each command runs:
+
+- **chupapi** — the Proxmox host 192.168.0.50, as root (no `sudo` — it
+  isn't installed there).
+- **hooyah** — the Proxmox host 192.168.0.10, as root (`ssh
+  root@192.168.0.10` from chupapi works: they're one cluster).
+- **CT** — inside the container (`pct enter 119` on hooyah; you are root).
+- **laptop** — PowerShell on the Windows laptop.
+
+Sizing: 4 cores and **6 GB RAM** + 2 GB swap. The e5 embedder (~2.5 GB),
+whisper `small` (~1 GB) and two Piper voices (~0.3 GB) all stay loaded;
+with 4 GB the container gets OOM-killed as soon as voice is used next to
+an upload.
+
+---
+
+## 1. Files on datapool, shared to hooyah (chupapi)
+
+```bash
+zfs create datapool/silva
+zfs create datapool/silva/files
+zfs create datapool/silva/backups
+# Unprivileged CT: container uid N is host uid 100000+N (NFS keeps the numbers).
+# The API runs as uid 1000 in Docker → 101000; dumps are written as CT root → 100000.
+chown 101000:101000 /datapool/silva/files
+chown 100000:100000 /datapool/silva/backups
+```
+
+Share both datasets with hooyah only (each dataset is its own filesystem,
+so both are exported):
+
+```bash
+apt install -y nfs-kernel-server
+cat >> /etc/exports <<'EOF'
+/datapool/silva/files   192.168.0.10(rw,sync,no_subtree_check)
+/datapool/silva/backups 192.168.0.10(rw,sync,no_subtree_check)
+EOF
+exportfs -ra
+```
+
+Check:
+
+```bash
+zfs list -r datapool/silva
+ls -ldn /datapool/silva/files /datapool/silva/backups
+exportfs -v
+```
+
+`ls -ldn` shows `101000 101000` for files and `100000 100000` for
+backups; `exportfs -v` lists both paths for 192.168.0.10.
+
+## 2. Mounts and the container (hooyah)
+
+Mount the shares:
+
+```bash
+apt install -y nfs-common
+mkdir -p /mnt/silva/files /mnt/silva/backups
+cat >> /etc/fstab <<'EOF'
+192.168.0.50:/datapool/silva/files   /mnt/silva/files   nfs4 rw,hard,_netdev 0 0
+192.168.0.50:/datapool/silva/backups /mnt/silva/backups nfs4 rw,hard,_netdev 0 0
+EOF
+systemctl daemon-reload
+mount -a
+```
+
+Check:
+
+```bash
+findmnt -t nfs4
+touch /mnt/silva/backups/.nfs-test && ls -ln /mnt/silva/backups/.nfs-test && rm /mnt/silva/backups/.nfs-test
+```
+
+Both mounts are listed. (The test file is owned by `65534` — root on
+hooyah is "squashed" to nobody on the share, which is fine: only the
+container's users write there.)
+
+The folder the deploy uses to ask hooyah for a snapshot (section 8):
+
+```bash
+mkdir -p /var/lib/silva-deploy
+chmod 1777 /var/lib/silva-deploy
+```
+
+A hookscript that refuses to start the container while the NFS shares are
+missing (otherwise uploads would land on hooyah's own disk when chupapi
+is down):
+
+Hookscripts live on a storage with the `snippets` content type. See what
+`local` allows now and add `snippets` to that list:
+
+```bash
+grep -A4 '^dir: local$' /etc/pve/storage.cfg
+```
+
+For example, when it shows `content iso,vztmpl,backup,import`:
+
+```bash
+pvesm set local --content iso,vztmpl,backup,import,snippets
+```
+
+```bash
+mkdir -p /var/lib/vz/snippets
+cat > /var/lib/vz/snippets/silva-nfs-check.sh <<'EOF'
+#!/bin/sh
+# Proxmox hookscript for CT 119: only start with chupapi's NFS shares mounted.
+phase="$2"
+if [ "$phase" = "pre-start" ]; then
+  for m in /mnt/silva/files /mnt/silva/backups; do
+    mountpoint -q "$m" || mount "$m" || { echo "silva: $m is not mounted (is chupapi up?)" >&2; exit 1; }
+  done
+fi
+exit 0
+EOF
+chmod 755 /var/lib/vz/snippets/silva-nfs-check.sh
+```
+
+Get the current Debian 13 template:
+
+```bash
+pveam update
+pveam available --section system | grep debian-13
+```
+
+Download the newest one listed (the name below is an example — use the one
+from the list):
+
+```bash
+pveam download local debian-13-standard_13.1-2_amd64.tar.zst
+```
+
+Create CT 119 (unprivileged, nesting + keyctl for Docker, 32 GB rootfs on
+`local-lvm`, starts on boot after the other guests):
+
+```bash
+pct create 119 local:vztmpl/debian-13-standard_13.1-2_amd64.tar.zst \
+  --hostname silva \
+  --cores 4 --memory 6144 --swap 2048 \
+  --rootfs local-lvm:32 \
+  --net0 name=eth0,bridge=vmbr0,ip=dhcp \
+  --unprivileged 1 \
+  --features nesting=1,keyctl=1 \
+  --ostype debian --onboot 1 --startup order=90,up=0 \
+  --hookscript local:snippets/silva-nfs-check.sh
+pct set 119 -mp0 /mnt/silva/files,mp=/data/files \
+  -mp1 /mnt/silva/backups,mp=/data/backups \
+  -mp2 /var/lib/silva-deploy,mp=/data/deploy
+```
+
+TUN device for Tailscale:
+
+```bash
+cat >> /etc/pve/lxc/119.conf <<'EOF'
+lxc.cgroup2.devices.allow: c 10:200 rwm
+lxc.mount.entry: /dev/net/tun dev/net/tun none bind,create=file
+EOF
+pct start 119
+```
+
+Check:
+
+```bash
+pct status 119
+pct config 119
+pct exec 119 -- ls -ldn /data/files /data/backups /data/deploy /dev/net/tun
+```
+
+`status: running`; the config shows `features: keyctl=1,nesting=1`, the
+hookscript, `mp0`–`mp2` and the two `lxc.` lines; inside, `/data/files`
+is owned by `1000 1000` and `/dev/net/tun` exists.
+
+## 3. Base system, Docker and Tailscale (CT)
+
+On hooyah:
+
+```bash
+pct enter 119
+```
+
+```bash
+apt update && apt full-upgrade -y
+apt install -y curl git ca-certificates openssl nano unattended-upgrades
+curl -fsSL https://get.docker.com | sh
+curl -fsSL https://tailscale.com/install.sh | sh
+```
+
+Check:
+
+```bash
+docker info --format '{{.ServerVersion}} {{.Driver}}'
+docker compose version
+docker run --rm hello-world
+tailscale version
+```
+
+The storage driver is `overlay2` (or `overlayfs`).
+
+**Tailscale tag.** In the Tailscale admin console → Access controls, make
+sure the tag exists (and, if your policy restricts traffic, that silva can
+reach the LLM VM, SearXNG and Nextcloud, and your devices can reach silva):
+
+```json
+"tagOwners": {
+  "tag:silva": ["autogroup:admin"]
+},
+"grants": [
+  { "src": ["autogroup:member"], "dst": ["tag:silva"], "ip": ["443"] },
+  { "src": ["tag:silva"], "dst": ["tag:llm"], "ip": ["8080"] }
+]
+```
+
+(Only add grants if you use them already; with the default allow-all
+policy nothing is needed besides `tagOwners`.)
+
+Bring it up (open the printed login URL on the laptop):
+
+```bash
+tailscale up --hostname=silva --advertise-tags=tag:silva
+```
+
+Check:
+
+```bash
+tailscale status
+tailscale ip -4
+curl -fsS http://100.108.35.113:8080/v1/models | head -c 300; echo
+```
+
+The last command lists `qwen4` — the LLM is reachable from the container.
+
+## 4. Deploy user, GitHub runner and the code (CT)
+
+Code reaches the container only through GitHub Actions: every push to the
+`development` branch runs the tests on GitHub, then a **self-hosted
+runner inside this CT** copies the code to `/opt/silva/api` and runs
+`scripts/deploy.sh` (dump, snapshot, build, migrate, restart, health
+check, roll back the image when unhealthy). The runner only makes
+outgoing connections to GitHub — nothing is opened up. The workflow is
+`.github/workflows/deploy.yml`; it only reacts to pushes and the "Run
+workflow" button, never to pull requests (keep the repo private).
+
+A dedicated user runs the runner and the deploys:
+
+```bash
+apt install -y rsync
+useradd -m -s /bin/bash deploy
+usermod -aG docker deploy
+mkdir -p /opt/silva/api
+chown -R deploy:deploy /opt/silva
+```
+
+Check:
+
+```bash
+id deploy
+su - deploy -c 'docker ps'
+ls -ld /opt/silva/api
+```
+
+`id` lists the `docker` group; `docker ps` works as deploy (an empty list).
+
+**Register the runner.** On GitHub: the silva-assist-api repo → Settings
+→ Actions → Runners → **New self-hosted runner** → Linux, x64. That page
+shows the download commands with the current version and a one-hour
+registration token. Run them as `deploy`, with these options for
+`config.sh`:
+
+```bash
+su - deploy
+mkdir actions-runner && cd actions-runner
+# paste the "Download" commands from the GitHub page here (curl … and tar xzf …)
+./config.sh --url https://github.com/dasilvadevelopment/silva-assist-api \
+  --token <TOKEN-FROM-THE-PAGE> --name silva-ct119 --labels silva --unattended
+exit
+```
+
+Back as root, install its dependencies and run it as a service:
+
+```bash
+cd /home/deploy/actions-runner
+./bin/installdependencies.sh
+./svc.sh install deploy
+./svc.sh start
+```
+
+Check:
+
+```bash
+./svc.sh status
+```
+
+It says `active (running)`, and on GitHub (Settings → Actions → Runners)
+**silva-ct119** is listed as *Idle* with the label `silva`.
+
+**First code.** On the laptop, commit the work (including
+`.github/workflows/deploy.yml`) and push it to `development`. In the
+repo's **Actions** tab, "Test and deploy" runs: the tests, then the
+deploy job on silva-ct119, which puts the code in `/opt/silva/api` and
+stops with "there is no .env yet". (Without a new commit: Actions → Test
+and deploy → **Run workflow** → branch `development`.)
+
+Check (CT):
+
+```bash
+ls /opt/silva/api
+```
+
+shows `app`, `alembic`, `docker-compose.prod.yml`, `scripts`, ….
+
+### 4b. Settings (CT)
+
+Create the production `.env`:
+
+```bash
+cd /opt/silva/api
+cp .env.example .env
+echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)" >> .env
+chown deploy:deploy .env
+chmod 600 .env
+nano .env
+```
+
+Set at least these (the rest can keep the defaults):
+
+```ini
+DEBUG=false
+LLM_BASE_URL="http://100.108.35.113:8080/v1"
+LLM_DEFAULT_MODEL="qwen4"
+TIMEZONE="Europe/Amsterdam"
+
+# DATABASE_URL and STORAGE_ROOT are set by docker-compose.prod.yml — leave the lines as they are.
+
+AUTH_USERNAME="kevin"
+# AUTH_PASSWORD_HASH='…'   ← next step (or copy the line from the laptop's .env)
+
+SEARXNG_URL="https://searxng.taile3e54e.ts.net"
+
+CALDAV_URL="https://nextcloud.taile3e54e.ts.net/remote.php/dav"
+CALDAV_USERNAME="kevin"
+CALDAV_APP_PASSWORD="xxxxx-xxxxx-xxxxx-xxxxx-xxxxx"
+CALDAV_TODO_LIST="Silva"
+
+VAPID_SUBJECT="mailto:you@example.com"
+BRIEFING_TIME="07:30"
+
+WHISPER_MODEL="small"
+```
+
+Notifications need nothing else: the API pushes to the UnifiedPush
+endpoint that ntfy on the phone registered (encrypted Web Push, via
+ntfy.sh); the VAPID keys are generated on first start and stored in the
+database.
+
+Build the image, then make the login hash (it asks for the password
+twice and prints one line):
+
+```bash
+docker compose -f docker-compose.prod.yml build
+docker compose -f docker-compose.prod.yml run --rm --no-deps api python scripts/hash_password.py --print
+```
+
+Paste the printed `AUTH_PASSWORD_HASH='…'` line into `.env` (keep the
+single quotes — the hash contains `$`).
+
+Check:
+
+```bash
+grep -E '^(AUTH_USERNAME|AUTH_PASSWORD_HASH|LLM_BASE_URL|LLM_DEFAULT_MODEL|CALDAV_URL|POSTGRES_PASSWORD)=' .env | sed 's/=.*/=…set/'
+docker image ls silva-api
+```
+
+## 5. Database (CT)
+
+```bash
+cd /opt/silva/api
+docker compose -f docker-compose.prod.yml up -d db
+```
+
+Check:
+
+```bash
+docker compose -f docker-compose.prod.yml ps
+docker compose -f docker-compose.prod.yml exec db psql -U silva -c 'select version();'
+```
+
+### 5a. Bring over the data from the laptop (optional)
+
+Skip this for a fresh start.
+
+**laptop** — in `C:\github\silva\silva-assist-api`, with the dev database
+running (`docker compose up -d`) and the dev API stopped:
+
+```powershell
+docker compose exec db pg_dump -U silva -Fc -f /tmp/silva.dump silva
+docker compose cp db:/tmp/silva.dump .\silva.dump
+scp .\silva.dump root@192.168.0.50:/datapool/silva/backups/laptop.dump
+scp -r .\data\files root@192.168.0.50:/datapool/silva/
+```
+
+(The second `scp` merges the laptop's `data\files` into
+`/datapool/silva/files`.)
+
+**chupapi** — give the files to the API's user:
+
+```bash
+chown -R 101000:101000 /datapool/silva/files
+chown 100000:100000 /datapool/silva/backups/laptop.dump
+```
+
+**CT** — restore into the fresh database:
+
+```bash
+cd /opt/silva/api
+docker compose -f docker-compose.prod.yml exec -T db pg_restore -U silva -d silva --clean --if-exists --no-owner /backups/laptop.dump
+```
+
+Check:
+
+```bash
+docker compose -f docker-compose.prod.yml exec db psql -U silva -c 'select count(*) from files;'
+find /data/files -type f | wc -l
+```
+
+Both numbers should be about the same.
+
+### 5b. First start (CT)
+
+The same script the pipeline runs: build, migrations, start, wait until
+healthy.
+
+```bash
+su deploy -c 'sh /opt/silva/api/scripts/deploy.sh'
+```
+
+The first start downloads the e5 embedding model (~2 GB) into the
+`models` volume, so it takes a few minutes before it prints `==> manual
+is up`. Whisper (~480 MB) and the Piper voices (~60 MB each) download the
+first time you talk to Silva. From now on every push to `development`
+deploys by itself.
+
+Check:
+
+```bash
+cd /opt/silva/api
+docker compose -f docker-compose.prod.yml run --rm api alembic current
+docker compose -f docker-compose.prod.yml ps
+curl -fsS http://127.0.0.1:8000/health; echo
+```
+
+`alembic current` shows the newest revision with `(head)`; both services
+are `healthy`; health answers `{"status":"healthy",…}`.
+
+## 6. HTTPS on the tailnet (CT)
+
+```bash
+tailscale serve --bg http://127.0.0.1:8000
+```
+
+Check:
+
+```bash
+tailscale serve status
+curl -fsS https://silva.taile3e54e.ts.net/health; echo
+```
+
+From the phone (Tailscale on): open https://silva.taile3e54e.ts.net/health
+in the browser → `{"status":"healthy","service":"Silva API"}`.
+
+## 7. Backups
+
+What lives where:
+
+- uploaded files and database dumps: chupapi's `datapool` mirror
+  (`datapool/silva/files`, `datapool/silva/backups`);
+- the running database, model cache and code: the CT rootfs on hooyah's
+  single disk — covered by the nightly dump below, the deploy snapshots
+  (section 8) and a weekly vzdump.
+
+**Nightly database dump (CT)** into `datapool/silva/backups`, keeping 14
+days (`scripts/backup_db.sh`):
+
+```bash
+cat > /etc/systemd/system/silva-backup.service <<'EOF'
+[Unit]
+Description=Silva PostgreSQL dump
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /opt/silva/api/scripts/backup_db.sh
+EOF
+cat > /etc/systemd/system/silva-backup.timer <<'EOF'
+[Unit]
+Description=Nightly Silva PostgreSQL dump
+
+[Timer]
+OnCalendar=*-*-* 02:30
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+systemctl daemon-reload
+systemctl enable --now silva-backup.timer
+systemctl start silva-backup.service
+```
+
+Check:
+
+```bash
+systemctl list-timers silva-backup.timer
+journalctl -u silva-backup.service -n 5 --no-pager
+ls -lh /data/backups/
+```
+
+**Weekly vzdump of the CT (hooyah).** The cluster's `backups` storage is
+chupapi-only, so this job writes to hooyah's `local` storage and keeps 3.
+The NFS bind mounts are not part of it (they are on datapool already).
+
+```bash
+pvesh create /cluster/backup --id silva-weekly --node hooyah --vmid 119 \
+  --storage local --schedule 'sun 03:00' --mode snapshot --compress zstd \
+  --prune-backups keep-last=3 --enabled 1
+```
+
+Check:
+
+```bash
+pvesh get /cluster/backup/silva-weekly
+vzdump 119 --storage local --mode snapshot --compress zstd
+pvesm list local --content backup | grep vzdump-lxc-119
+```
+
+(The `vzdump` line runs one right away to test it.)
+
+**Daily snapshots of the files (chupapi)**, keeping 14:
+
+```bash
+cat > /etc/cron.d/silva-snapshots <<'EOF'
+15 3 * * * root zfs snapshot datapool/silva/files@daily-$(date +\%F) && zfs list -H -t snapshot -o name -s creation datapool/silva/files | grep '@daily-' | head -n -14 | xargs -r -n1 zfs destroy
+EOF
+```
+
+Check (the day after):
+
+```bash
+zfs list -t snapshot -r datapool/silva/files
+```
+
+## 8. Updates (automatic from `development`) and rollback
+
+Push to `development` → GitHub runs the tests → when they pass, the
+runner in CT 119 deploys (`scripts/deploy.sh`):
+
+1. pre-deploy database dump `silva-<date>-predeploy-<commit>.dump` in
+   `/datapool/silva/backups` (the 10 newest are kept);
+2. snapshots, made by hooyah (set up below): `pct snapshot` of the CT
+   (database, models, code) and a ZFS snapshot of `datapool/silva/files`
+   on chupapi, with the same name;
+3. build the image, run the migrations, restart;
+4. wait until the API is healthy — if it isn't, the previous image is
+   started again and the run is marked failed (red in the Actions tab).
+
+Follow a deploy in the repo's **Actions** tab, or in the CT:
+
+```bash
+journalctl -u 'actions.runner.*' -f
+```
+
+**Snapshots per deploy (hooyah).** The CT can't snapshot itself:
+`deploy.sh` writes a request into `/data/deploy` and this unit on hooyah
+makes the snapshots (keeping the 10 newest `deploy…` ones). It reaches
+chupapi over the cluster's root SSH.
+
+Check that SSH first:
+
+```bash
+ssh -o BatchMode=yes root@192.168.0.50 zfs list datapool/silva/files
+```
+
+```bash
+cat > /usr/local/sbin/silva-snapshot <<'EOF'
+#!/bin/sh
+# Snapshot CT 119 (pct) and chupapi's datapool/silva/files (ZFS) when the
+# silva deploy asks for it (request file written by scripts/deploy.sh).
+set -eu
+dir=/var/lib/silva-deploy
+[ -f "$dir/.snapshot-request" ] || exit 0
+token=$(head -c 80 "$dir/.snapshot-request" | tr -cd 'A-Za-z0-9._-')
+rm -f "$dir/.snapshot-request" "$dir/.snapshot-done"
+commit=$(echo "$token" | cut -d- -f1 | tr -cd 'A-Za-z0-9' | cut -c1-7)
+snap="deploy$(date +%Y%m%d%H%M%S)${commit:+_$commit}"
+pct snapshot 119 "$snap" --description "before deploy $token"
+ssh -o BatchMode=yes root@192.168.0.50 zfs snapshot "datapool/silva/files@$snap"
+# keep the 10 newest deploy snapshots on both sides
+pct listsnapshot 119 | grep -o 'deploy[0-9]\{14\}[A-Za-z0-9_]*' | sort | head -n -10 | xargs -r -n1 pct delsnapshot 119
+ssh -o BatchMode=yes root@192.168.0.50 \
+  "zfs list -H -t snapshot -o name -s creation datapool/silva/files | grep '@deploy' | head -n -10 | xargs -r -n1 zfs destroy"
+echo "$token $snap" > "$dir/.snapshot-done"
+chmod 644 "$dir/.snapshot-done"
+EOF
+chmod 755 /usr/local/sbin/silva-snapshot
+cat > /etc/systemd/system/silva-snapshot.service <<'EOF'
+[Unit]
+Description=Snapshots for a silva deploy
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/silva-snapshot
+EOF
+cat > /etc/systemd/system/silva-snapshot.path <<'EOF'
+[Unit]
+Description=Watch for silva deploy snapshot requests
+
+[Path]
+PathExists=/var/lib/silva-deploy/.snapshot-request
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable --now silva-snapshot.path
+```
+
+Check (hooyah):
+
+```bash
+systemctl is-active silva-snapshot.path
+echo test-1 > /var/lib/silva-deploy/.snapshot-request; sleep 10
+cat /var/lib/silva-deploy/.snapshot-done
+pct listsnapshot 119
+ssh root@192.168.0.50 zfs list -t snapshot -o name datapool/silva/files | grep deploy
+```
+
+`.snapshot-done` holds `test-1 deploy<timestamp>_test`; the snapshot is
+listed for the CT and for the files. A deploy log then shows
+`==> Snapshot deploy…`.
+
+**Deploy by hand** (e.g. after changing `.env`) — same steps, without
+GitHub (CT):
+
+```bash
+su deploy -c 'sh /opt/silva/api/scripts/deploy.sh'
+```
+
+(Only `.env` changed? `docker compose -f docker-compose.prod.yml up -d`
+in `/opt/silva/api` is enough.)
+
+**Rollback** — when a deploy is bad, also after its migration already ran
+(the CT snapshot holds the old database and code). Pick the snapshot made
+*before* the bad deploy (its name ends with that deploy's commit):
+
+hooyah:
+
+```bash
+pct listsnapshot 119
+SNAP=deploy20261210093000_abc1234
+pct stop 119
+pct rollback 119 "$SNAP"
+ssh root@192.168.0.50 zfs rollback -r "datapool/silva/files@$SNAP"
+pct start 119
+```
+
+Check:
+
+```bash
+pct exec 119 -- curl -fsS http://127.0.0.1:8000/health; echo
+```
+
+Then revert or fix the bad commit on `development` — the next push
+deploys again. (The database alone can also go back with the pre-deploy
+dump: `pg_restore … --clean --if-exists` as in 5a.)
+
+## 9. The app: release build for the server (laptop)
+
+The repo builds two Android apps that install side by side
+(`app.config.js`): **Silva** (release, talks to the server) and **Silva
+Dev** (development build, loads JavaScript from the laptop — see the UI
+README). Same Android Studio setup as for the dev build.
+
+Build the release APK pointed at the server (PowerShell, in
+`C:\github\silva\silva-assist-ui`):
+
+```powershell
+$env:APP_VARIANT = "release"
+$env:EXPO_PUBLIC_API_URL = "https://silva.taile3e54e.ts.net"
+npx expo prebuild --platform android --clean
+cd android
+.\gradlew assembleRelease
+cd ..
+```
+
+Install on the Fold (USB debugging on, cable connected):
+
+```powershell
+adb install -r android\app\build\outputs\apk\release\app-release.apk
+```
+
+(Or copy `app-release.apk` to the phone and open it.) An update is the
+same build + `adb install -r`; your login and settings stay.
+
+The APK is signed with the Expo template's debug key — fine for your own
+phone, and every rebuild uses the same key so updates install over it.
+
+Back to development afterwards (regenerates `android/` as Silva Dev):
+
+```powershell
+Remove-Item Env:APP_VARIANT
+Remove-Item Env:EXPO_PUBLIC_API_URL
+npx expo prebuild --platform android --clean
+npx expo run:android --device
+```
+
+On the phone, in **Silva**: log in → Settings → Notifications → Turn on →
+Send test notification. Settings → Voice → Open assistant settings →
+Digital assistant app → **Silva** (not Silva Dev), and set the side button
+(Settings → Advanced features → Side button → Press and hold → Digital
+assistant; if your One UI doesn't offer that, use Double press → Open app →
+Silva, and the "Talk to Silva" shortcut / Quick Settings tile).
+
+## 10. Final checklist
+
+CT running on hooyah, on boot, right features (hooyah):
+
+```bash
+pct status 119
+pct config 119 | grep -E 'onboot|features|hookscript|mp[0-2]|memory|cores'
+findmnt -t nfs4
+```
+
+Tailscale up and serving (hooyah):
+
+```bash
+pct exec 119 -- tailscale status --self
+pct exec 119 -- tailscale serve status
+```
+
+Runner online and the last deploy green (GitHub → Actions → "Test and
+deploy"), and the snapshot hook armed (hooyah):
+
+```bash
+pct exec 119 -- bash -c 'cd /home/deploy/actions-runner && ./svc.sh status | head -3'
+systemctl is-active silva-snapshot.path
+```
+
+Containers healthy, migrations at head (hooyah):
+
+```bash
+pct exec 119 -- bash -c 'cd /opt/silva/api && docker compose -f docker-compose.prod.yml ps && docker compose -f docker-compose.prod.yml run --rm api alembic current'
+```
+
+Health over HTTPS (also open it in the phone's browser):
+
+```bash
+curl -fsS https://silva.taile3e54e.ts.net/health; echo
+```
+
+Login (replace the password):
+
+```bash
+curl -fsS -X POST https://silva.taile3e54e.ts.net/api/auth/login -H 'Content-Type: application/json' -d '{"username": "kevin", "password": "…", "device": "checklist"}'
+```
+
+→ `{"token": "…"}`. Then, with that token:
+
+```bash
+TOKEN=paste-the-token-here
+curl -fsS https://silva.taile3e54e.ts.net/api/llm/models -H "Authorization: Bearer $TOKEN"; echo
+curl -fsS https://silva.taile3e54e.ts.net/api/planner/status -H "Authorization: Bearer $TOKEN"; echo
+curl -fsS https://silva.taile3e54e.ts.net/api/voice/status -H "Authorization: Bearer $TOKEN"; echo
+```
+
+Models include `qwen4`; the planner says CalDAV is configured; voice is
+enabled.
+
+Upload and chat — in the Silva app: upload a receipt photo (Home →
+Camera) → it gets filed; in Chat ask "what did I just upload?" → the
+answer cites the file. The file is on datapool (chupapi):
+
+```bash
+find /datapool/silva/files -mmin -30 -type f
+```
+
+Notification test (after turning notifications on in the app):
+
+```bash
+curl -fsS -X POST "https://silva.taile3e54e.ts.net/api/push/test?channel=Reminders" -H "Authorization: Bearer $TOKEN"; echo
+```
+
+→ `{"delivered": 1}` and a Silva notification on the phone.
+
+Voice: hold the side button, ask "wat staat er vandaag op mijn agenda?" →
+the answer is shown and read aloud.
+
+Backups (chupapi, then hooyah):
+
+```bash
+ls -lh /datapool/silva/backups/
+```
+
+```bash
+pvesm list local --content backup | grep vzdump-lxc-119
+```

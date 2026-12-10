@@ -1,1 +1,1 @@
-"""Core configuration for the Silva Assist API."""
+"""Core configuration for the Silva API."""

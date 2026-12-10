@@ -1,1 +1,1 @@
-"""Silva Assist API application package."""
+"""Silva API application package."""

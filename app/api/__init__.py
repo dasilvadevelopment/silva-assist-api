@@ -1,1 +1,1 @@
-"""API layer for the Silva Assist API."""
+"""API layer for the Silva API."""

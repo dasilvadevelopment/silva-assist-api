@@ -13,6 +13,14 @@ venv/
 # Environment files
 .env
 
+# Local file storage (uploads, inbox)
+data/
+
+# Local test artifacts
+test-data/
+*.log
+logs/
+
 # Tooling caches
 .pytest_cache/
 .mypy_cache/

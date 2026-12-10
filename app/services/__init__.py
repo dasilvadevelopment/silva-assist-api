@@ -1,0 +1,1 @@
+"""Service layer: ingestion pipeline and embedding model."""
