@@ -316,21 +316,23 @@ pages used), `event: confirm` (a proposed change).
 | --- | --- | --- |
 | `search_files`, `get_file_stats` | hybrid search / totals over your files | no |
 | `list_folders`, `list_folder_files` | your folders and what's in them | no |
-| `move_files`, `delete_files` | move files to another folder (created if new) / delete them permanently | yes |
+| `move_files`, `delete_files` | move files to another folder (created if new) / delete them permanently | delete only |
 | `delete_folder` | delete a folder and its subfolders; its files are moved elsewhere or deleted, as you choose | yes |
-| `remember`, `forget`, `list_memories` | personal facts Silva keeps in mind | remember/forget: yes |
+| `remember`, `forget`, `list_memories` | personal facts Silva keeps in mind | forget only |
 | `web_search`, `fetch_page` | SearXNG search, readable page text | no |
-| `list_todos`, `add_todo`, `update_todo`, `complete_todo`, `delete_todo` | CalDAV todos, in any of your lists (default `CALDAV_TODO_LIST`) | changes: yes |
-| `list_todo_lists`, `create_todo_list` | your todo lists (own and shared); a new list only after you confirm | create: yes |
-| `list_events`, `add_event`, `update_event`, `delete_event` | CalDAV calendar | changes: yes |
+| `list_todos`, `add_todo`, `update_todo`, `complete_todo`, `delete_todo` | CalDAV todos, in any of your lists (default `CALDAV_TODO_LIST`) | delete only |
+| `list_todo_lists`, `create_todo_list` | your todo lists (own and shared); Silva asks before making a list you named that doesn't exist | no |
+| `list_events`, `add_event`, `update_event`, `delete_event` | CalDAV calendar | delete only |
 | `get_briefing`, `get_spending` | today's briefing, spending per month/category | no |
 
 There is no catch-all `other` folder: when the classifier (or Silva in chat) isn't sure where a file belongs, it asks you, with concrete folders as options. Migration 0010 removes an existing `other` folder; its files wait under "Needs your input" until you pick a folder.
 
-A change is never made directly: the answer ends with a card (Confirm /
-Edit / Cancel). `POST /api/actions/<id>/confirm` (optionally with edited
-`args`) runs it, then the app calls `POST /api/chats/<id>/continue
-{"action_id"}` so Silva finishes the answer with the result.
+Only **deleting** waits for you: the answer ends with a card (Confirm /
+Edit / Cancel) and nothing is deleted until you confirm. Adding and
+changing things (todos, events, lists, memories, moving files) happens
+right away (`CONFIRM_ONLY_DELETES=false` brings back a card for every
+change). Questions about uploads are unaffected: when a file is unclear
+you still get asked.
 
 ```bash
 curl $API/api/memories -H "$AUTH"

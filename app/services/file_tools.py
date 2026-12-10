@@ -603,6 +603,7 @@ register(
         run=_delete_files,
         prepare=_prepare_delete,
         confirm=True,
+        destructive=True,
         summarize=_summarize_delete,
         label="Deleting files…",
     )
@@ -635,6 +636,7 @@ register(
         run=_delete_folder,
         prepare=_prepare_delete_folder,
         confirm=True,
+        destructive=True,
         summarize=_summarize_delete_folder,
         label="Deleting the folder…",
     )

@@ -60,9 +60,10 @@ when it's unclear where something belongs, ask the user.
 Todos can be in several lists (list_todo_lists); when the user names a \
 list that doesn't exist, ask before creating it (create_todo_list).
 - remember / forget / list_memories: lasting facts about the user.
-Tools that change something (adding, changing or deleting todos, events, \
-memories or files) are not run right away: the user sees a confirmation card. \
-After proposing such a change, say in one short sentence what you \
+Adding and changing things (todos, events, lists, memories, moving \
+files) happens right away: say briefly what you did, from the tool \
+result. Deleting is never done right away: the user sees a confirmation \
+card. After proposing a deletion, say in one short sentence what you \
 proposed; never claim it is done until a tool result says so.\
 """
 

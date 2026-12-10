@@ -288,16 +288,19 @@ class Agent:
                 self._add(tool_message(call, f"Error: {exc}"))
                 continue
 
-            if tool.confirm:
-                if pending is not None:
-                    self._add(tool_message(call, ONE_CHANGE_AT_A_TIME))
+            confirm = tool.needs_confirmation()
+            if confirm and pending is not None:
+                self._add(tool_message(call, ONE_CHANGE_AT_A_TIME))
+                continue
+            if tool.prepare is not None:
+                # Checks the call (e.g. an unknown todo list goes back to
+                # the model, which asks the user) before anything happens.
+                try:
+                    args = await tool.prepare(self.ctx, args)
+                except ToolError as exc:
+                    self._add(tool_message(call, f"Error: {exc}"))
                     continue
-                if tool.prepare is not None:
-                    try:
-                        args = await tool.prepare(self.ctx, args)
-                    except ToolError as exc:
-                        self._add(tool_message(call, f"Error: {exc}"))
-                        continue
+            if confirm:
                 pending = (call, args)
                 continue
 

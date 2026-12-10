@@ -92,6 +92,9 @@ class Settings(BaseSettings):
     # Tool-calling chat: at most this many model rounds per answer (each
     # round may call tools; the last one must answer).
     agent_max_rounds: int = 6
+    # Only deleting asks for confirmation in the chat; adding and changing
+    # (todos, events, memories, moving files) happen right away.
+    confirm_only_deletes: bool = True
     # Characters of a tool result sent back to the model.
     agent_tool_result_chars: int = 8000
 

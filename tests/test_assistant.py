@@ -19,6 +19,7 @@ from app.api.routes import llm as llm_routes
 from app.models.assistant import ActionStatus, Memory, PendingAction
 from app.models.chats import ChatMessage
 from app.services import agent, chats as chat_service, embeddings, memory, web
+from app.core.config import get_settings
 from app.services.tools import ToolError
 from tests.test_chats import TopicEmbedder, _drain, _new_chat
 from tests.test_db_ingest import _db_reachable, api_client, session_factory  # noqa: F401
@@ -88,6 +89,9 @@ def model(monkeypatch, session_factory):
     monkeypatch.setattr(chat_service, "chat_completion", fake_completion)
     monkeypatch.setattr(embeddings, "_embedder", TopicEmbedder())
     monkeypatch.setattr(database, "async_session_factory", session_factory)
+    # These tests exercise the confirmation flow with ordinary changes too;
+    # the default (only deletes are confirmed) is tested separately.
+    monkeypatch.setattr(get_settings(), "confirm_only_deletes", False)
     return state
 
 
@@ -410,3 +414,29 @@ class TestMemoryApi:
         assert (await api_client.get("/api/actions", params={"suggestions_only": True})).json() == []
         missing = uuid.uuid4()
         assert (await api_client.post(f"/api/actions/{missing}/cancel")).status_code == 409
+
+
+@db_only
+class TestOnlyDeletesAreConfirmed:
+    async def test_adding_runs_right_away_and_deleting_waits(
+        self, api_client, model, session_factory, monkeypatch
+    ) -> None:
+        monkeypatch.setattr(get_settings(), "confirm_only_deletes", True)
+        model["rounds"] = [
+            tool_round(("remember", {"fact": "Kevin drinks his coffee black"})),
+            text_round("Onthouden."),
+        ]
+        chat_id = await _new_chat(api_client)
+        body = await _reply(api_client, chat_id, "Onthoud dat ik mijn koffie zwart drink")
+        assert not [p for n, p in events(body) if n == "confirm"]
+        assert answer_text(body) == "Onthouden."
+        async with session_factory() as session:
+            memories = (await session.execute(select(Memory))).scalars().all()
+        assert [m.content for m in memories] == ["Kevin drinks his coffee black"]
+
+        model["rounds"] = [tool_round(("forget", {"memory_id": memories[0].id}))]
+        body = await _reply(api_client, chat_id, "Vergeet dat weer")
+        confirm = [p for n, p in events(body) if n == "confirm"]
+        assert len(confirm) == 1 and confirm[0]["tool"] == "forget"
+        async with session_factory() as session:
+            assert len((await session.execute(select(Memory))).scalars().all()) == 1
