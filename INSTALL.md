@@ -704,45 +704,25 @@ Then revert or fix the bad commit on `development` — the next push
 deploys again. (The database alone can also go back with the pre-deploy
 dump: `pg_restore … --clean --if-exists` as in 5a.)
 
-## 9. The app: release build for the server (laptop)
+## 9. The app: built by GitHub (phone)
 
-The repo builds two Android apps that install side by side
-(`app.config.js`): **Silva** (release, talks to the server) and **Silva
-Dev** (development build, loads JavaScript from the laptop — see the UI
-README). Same Android Studio setup as for the dev build.
+`silva-assist-ui/.github/workflows/android.yml` builds the Android apps on
+GitHub — no Android Studio needed:
 
-Build the release APK pointed at the server (PowerShell, in
-`C:\github\silva\silva-assist-ui`):
+- every push to `development` in silva-assist-ui → **Silva** (release build,
+  talks to `https://silva.taile3e54e.ts.net`, no laptop needed);
+- Actions → **Android builds** → Run workflow → `development` or `both` →
+  also **Silva Dev** (the development build, for `npm start` on the laptop).
 
-```powershell
-$env:APP_VARIANT = "release"
-$env:EXPO_PUBLIC_API_URL = "https://silva.taile3e54e.ts.net"
-npx expo prebuild --platform android --clean
-cd android
-.\gradlew assembleRelease
-cd ..
-```
+Each run publishes a GitHub release `android-<n>` with the APK(s). On the
+Fold: open the repo's **Releases** in the browser or GitHub app (logged in,
+the repo is private) → download `silva-<sha>.apk` → open it → Install
+(allow "install unknown apps" for the browser once). Updates install over
+the previous one; your login and settings stay. The 5 newest Android
+releases are kept.
 
-Install on the Fold (USB debugging on, cable connected):
-
-```powershell
-adb install -r android\app\build\outputs\apk\release\app-release.apk
-```
-
-(Or copy `app-release.apk` to the phone and open it.) An update is the
-same build + `adb install -r`; your login and settings stay.
-
-The APK is signed with the Expo template's debug key — fine for your own
-phone, and every rebuild uses the same key so updates install over it.
-
-Back to development afterwards (regenerates `android/` as Silva Dev):
-
-```powershell
-Remove-Item Env:APP_VARIANT
-Remove-Item Env:EXPO_PUBLIC_API_URL
-npx expo prebuild --platform android --clean
-npx expo run:android --device
-```
+Both apps install side by side and are signed with the Expo template's
+debug key — fine for your own phone, and every build uses the same key.
 
 On the phone, in **Silva**: log in → Settings → Notifications → Turn on →
 Send test notification. Settings → Voice → Open assistant settings →
@@ -834,3 +814,258 @@ ls -lh /datapool/silva/backups/
 ```bash
 pvesm list local --content backup | grep vzdump-lxc-119
 ```
+
+## 11. Monitoring (chupapi)
+
+Every 5 minutes chupapi checks that the API answers, that last night's
+database dump exists and (once section 12 is done) that the off-site backup
+ran. Alerts go to the same ntfy topic as the ZFS alerts (from
+`/etc/zfs/zed.d/zed.rc`): once when something breaks, every 6 hours while it
+stays broken, and once when it recovers. (Script also in the API repo:
+`scripts/chupapi/silva-healthcheck.sh`.)
+
+```bash
+cat > /usr/local/sbin/silva-healthcheck <<'EOF'
+#!/bin/sh
+# Silva health check for chupapi (root, systemd timer every 5 minutes).
+# Alerts via the ntfy topic from ZED (/etc/zfs/zed.d/zed.rc): once when a
+# check starts failing, again every 6 hours while it keeps failing, and a
+# "recovered" message when it passes again.
+set -u
+
+URL="https://silva.taile3e54e.ts.net/health"
+BACKUPS=/datapool/silva/backups
+OFFSITE_STAMP=/var/lib/silva-offsite/last-success
+STATE=/var/lib/silva-healthcheck
+REPEAT=21600   # seconds between repeated alerts
+
+. /etc/zfs/zed.d/zed.rc
+mkdir -p "$STATE"
+now=$(date +%s)
+
+notify() { # title, message, priority, tags
+  [ -n "${ZED_NTFY_TOPIC:-}" ] || return 0
+  if [ -n "${ZED_NTFY_ACCESS_TOKEN:-}" ]; then
+    curl -fsS -m 20 -H "Authorization: Bearer $ZED_NTFY_ACCESS_TOKEN" \
+      -H "Title: $1" -H "Priority: $3" -H "Tags: $4" -d "$2" \
+      "${ZED_NTFY_URL:-https://ntfy.sh}/$ZED_NTFY_TOPIC" >/dev/null
+  else
+    curl -fsS -m 20 -H "Title: $1" -H "Priority: $3" -H "Tags: $4" -d "$2" \
+      "${ZED_NTFY_URL:-https://ntfy.sh}/$ZED_NTFY_TOPIC" >/dev/null
+  fi
+}
+
+# check NAME OK MESSAGE
+check() {
+  name=$1 ok=$2 msg=$3 file="$STATE/$1"
+  if [ "$ok" = yes ]; then
+    if [ -f "$file" ]; then
+      rm -f "$file"
+      notify "Silva: $name OK again" "$name recovered." default white_check_mark
+    fi
+    return
+  fi
+  last=$(cat "$file" 2>/dev/null || echo 0)
+  if [ $((now - last)) -ge $REPEAT ]; then
+    echo "$now" > "$file"
+    notify "Silva: $name" "$msg" high warning
+  fi
+  echo "FAIL $name: $msg"
+}
+
+# 1. API reachable and healthy (3 tries, so a deploy restart doesn't alert)
+ok=no
+for i in 1 2 3; do
+  if curl -fsS -m 15 "$URL" >/dev/null 2>&1; then ok=yes; break; fi
+  sleep 30
+done
+check api "$ok" "$URL is not answering (CT 119 on hooyah)."
+
+# 2. Newest database dump younger than 26 hours
+newest=$(find "$BACKUPS" -maxdepth 1 -name '*.dump' -printf '%T@\n' 2>/dev/null | sort -n | tail -1 | cut -d. -f1)
+if [ -n "$newest" ] && [ $((now - newest)) -lt 93600 ]; then ok=yes; else ok=no; fi
+check backup "$ok" "No database dump in $BACKUPS from the last 26 hours."
+
+# 3. Off-site backup succeeded in the last 50 hours (only once it is set up)
+if [ -f /root/.config/silva-offsite.env ]; then
+  last=$(cat "$OFFSITE_STAMP" 2>/dev/null || echo 0)
+  if [ $((now - last)) -lt 180000 ]; then ok=yes; else ok=no; fi
+  check offsite "$ok" "No successful off-site backup in the last 50 hours (journalctl -u silva-offsite)."
+fi
+exit 0
+EOF
+chmod 755 /usr/local/sbin/silva-healthcheck
+
+cat > /etc/systemd/system/silva-healthcheck.service <<'EOF'
+[Unit]
+Description=Silva health check
+After=network-online.target tailscaled.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/silva-healthcheck
+EOF
+
+cat > /etc/systemd/system/silva-healthcheck.timer <<'EOF'
+[Unit]
+Description=Silva health check every 5 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now silva-healthcheck.timer
+```
+
+Check it ran clean (no `FAIL` lines):
+
+```bash
+systemctl start silva-healthcheck.service; journalctl -u silva-healthcheck -n 5 --no-pager
+```
+
+Alert test — stop the API on hooyah for a few minutes:
+
+```bash
+pct exec 119 -- docker stop silva-api-1
+```
+
+→ within ~7 minutes an ntfy "Silva: api" alert. Then start it again and
+wait for "Silva: api OK again":
+
+```bash
+pct exec 119 -- docker start silva-api-1
+```
+
+## 12. Off-site backup (chupapi)
+
+Everything above lives in the house (chupapi + hooyah). This copies the
+uploaded files and the database dumps, encrypted, to a Hetzner Storage Box
+every night with restic, keeping 7 daily, 4 weekly and 6 monthly versions.
+
+**Storage Box** (one-time, in the browser): Hetzner Robot → Storage Box →
+order BX11 (1 TB) → in its settings turn on **SSH support** and
+**External reachability**, and set a password. Note the username (`uXXXXXX`).
+
+Install restic and give chupapi an SSH key for the box (enter the box
+password once):
+
+```bash
+apt install -y restic
+ssh-keygen -t ed25519 -N '' -f /root/.ssh/silva-offsite
+BOX=uXXXXXX
+cat /root/.ssh/silva-offsite.pub | ssh -p 23 $BOX@$BOX.your-storagebox.de install-ssh-key
+cat >> /root/.ssh/config <<EOF
+
+Host silva-offsite
+    HostName $BOX.your-storagebox.de
+    User $BOX
+    Port 23
+    IdentityFile /root/.ssh/silva-offsite
+EOF
+```
+
+Check the key works (no password prompt):
+
+```bash
+ssh silva-offsite ls
+```
+
+Repository password and settings — **store a copy of the password in your
+password manager**; without it the backup can't be read:
+
+```bash
+mkdir -p /root/.config && chmod 700 /root/.config
+openssl rand -base64 32 > /root/.config/silva-offsite.pass
+chmod 600 /root/.config/silva-offsite.pass
+cat > /root/.config/silva-offsite.env <<'EOF'
+RESTIC_REPOSITORY=sftp:silva-offsite:silva-restic
+RESTIC_PASSWORD_FILE=/root/.config/silva-offsite.pass
+EOF
+chmod 600 /root/.config/silva-offsite.env
+set -a; . /root/.config/silva-offsite.env; set +a
+restic init
+cat /root/.config/silva-offsite.pass
+```
+
+Script and nightly timer (script also in the API repo:
+`scripts/chupapi/silva-offsite.sh`):
+
+```bash
+cat > /usr/local/sbin/silva-offsite <<'EOF'
+#!/bin/sh
+# Nightly off-site backup of Silva's files and database dumps with restic
+# (chupapi, root). Settings in /root/.config/silva-offsite.env.
+set -eu
+. /root/.config/silva-offsite.env
+export RESTIC_REPOSITORY RESTIC_PASSWORD_FILE
+
+restic backup --tag silva --host chupapi \
+  /datapool/silva/files /datapool/silva/backups
+restic forget --tag silva --host chupapi --prune \
+  --keep-daily 7 --keep-weekly 4 --keep-monthly 6
+# Sundays: verify 5% of the data as well
+if [ "$(date +%u)" = 7 ]; then restic check --read-data-subset=5%; fi
+
+mkdir -p /var/lib/silva-offsite
+date +%s > /var/lib/silva-offsite/last-success
+EOF
+chmod 755 /usr/local/sbin/silva-offsite
+
+cat > /etc/systemd/system/silva-offsite.service <<'EOF'
+[Unit]
+Description=Silva off-site backup (restic)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/silva-offsite
+Nice=10
+IOSchedulingClass=idle
+EOF
+
+cat > /etc/systemd/system/silva-offsite.timer <<'EOF'
+[Unit]
+Description=Silva off-site backup nightly
+
+[Timer]
+OnCalendar=*-*-* 04:30
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now silva-offsite.timer
+```
+
+First run now (the first upload takes a while):
+
+```bash
+systemctl start silva-offsite.service; journalctl -u silva-offsite -n 20 --no-pager
+```
+
+Check the snapshot is there:
+
+```bash
+set -a; . /root/.config/silva-offsite.env; set +a; restic snapshots
+```
+
+A failed or missed run shows up as an ntfy "Silva: offsite" alert (section
+11) after 50 hours.
+
+**Restore** (example: one folder of files, to a temporary place):
+
+```bash
+set -a; . /root/.config/silva-offsite.env; set +a
+restic restore latest --target /tmp/silva-restore --include /datapool/silva/files/bills
+```
+
+A database dump restores the same way (`--include /datapool/silva/backups`),
+then load it with `pg_restore … --clean --if-exists` as in 5a.
