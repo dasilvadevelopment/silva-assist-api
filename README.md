@@ -3,7 +3,7 @@
 FastAPI backend service for Silva.
 
 This README covers development on the laptop. To run it permanently on
-the homelab (CT 119 on chupapi, `https://silva.taile3e54e.ts.net`), see
+the homelab (CT 119 on hooyah, `https://silva.taile3e54e.ts.net`), see
 [INSTALL.md](INSTALL.md).
 
 ## Prerequisites
