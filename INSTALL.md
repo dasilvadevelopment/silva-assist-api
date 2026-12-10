@@ -28,8 +28,11 @@ Where each command runs:
 
 - **chupapi** — the Proxmox host 192.168.0.50, as root (no `sudo` — it
   isn't installed there).
-- **hooyah** — the Proxmox host 192.168.0.10, as root (`ssh
-  root@192.168.0.10` from chupapi works: they're one cluster).
+- **hooyah** — the Proxmox host 192.168.0.10, as root. From chupapi:
+  `ssh -o HostKeyAlias=hooyah -o UserKnownHostsFile=/etc/pve/nodes/hooyah/ssh_known_hosts root@192.168.0.10`
+  (Proxmox 9 keeps each node's host key there, not in `known_hosts`, so a
+  plain `ssh root@192.168.0.10` fails with "Host key verification
+  failed"). The same goes the other way, hooyah → chupapi.
 - **CT** — inside the container (`pct enter 119` on hooyah; you are root).
 - **laptop** — PowerShell on the Windows laptop.
 
@@ -87,19 +90,22 @@ cat >> /etc/fstab <<'EOF'
 192.168.0.50:/datapool/silva/backups /mnt/silva/backups nfs4 rw,hard,_netdev 0 0
 EOF
 systemctl daemon-reload
-mount -a
+mount /mnt/silva/files
+mount /mnt/silva/backups
 ```
 
 Check:
 
 ```bash
 findmnt -t nfs4
-touch /mnt/silva/backups/.nfs-test && ls -ln /mnt/silva/backups/.nfs-test && rm /mnt/silva/backups/.nfs-test
+setpriv --reuid=100000 --regid=100000 --clear-groups touch /mnt/silva/backups/.nfs-test && ls -ln /mnt/silva/backups/.nfs-test && rm /mnt/silva/backups/.nfs-test
+setpriv --reuid=101000 --regid=101000 --clear-groups touch /mnt/silva/files/.nfs-test && ls -ln /mnt/silva/files/.nfs-test && rm /mnt/silva/files/.nfs-test
 ```
 
-Both mounts are listed. (The test file is owned by `65534` — root on
-hooyah is "squashed" to nobody on the share, which is fine: only the
-container's users write there.)
+Both mounts are listed, and the test files are owned by `100000` and
+`101000`: the container's root and its API user can write. (Root on
+hooyah itself can't — it is "squashed" to nobody on the share — that's
+intended.)
 
 The folder the deploy uses to ask hooyah for a snapshot (section 8):
 
@@ -596,12 +602,13 @@ journalctl -u 'actions.runner.*' -f
 **Snapshots per deploy (hooyah).** The CT can't snapshot itself:
 `deploy.sh` writes a request into `/data/deploy` and this unit on hooyah
 makes the snapshots (keeping the 10 newest `deploy…` ones). It reaches
-chupapi over the cluster's root SSH.
+chupapi over the cluster's root SSH (with the node's host key from
+`/etc/pve/nodes/chupapi/ssh_known_hosts`).
 
 Check that SSH first:
 
 ```bash
-ssh -o BatchMode=yes root@192.168.0.50 zfs list datapool/silva/files
+ssh -o HostKeyAlias=chupapi -o UserKnownHostsFile=/etc/pve/nodes/chupapi/ssh_known_hosts -o BatchMode=yes root@192.168.0.50 zfs list datapool/silva/files
 ```
 
 ```bash
@@ -617,10 +624,10 @@ rm -f "$dir/.snapshot-request" "$dir/.snapshot-done"
 commit=$(echo "$token" | cut -d- -f1 | tr -cd 'A-Za-z0-9' | cut -c1-7)
 snap="deploy$(date +%Y%m%d%H%M%S)${commit:+_$commit}"
 pct snapshot 119 "$snap" --description "before deploy $token"
-ssh -o BatchMode=yes root@192.168.0.50 zfs snapshot "datapool/silva/files@$snap"
+ssh -o HostKeyAlias=chupapi -o UserKnownHostsFile=/etc/pve/nodes/chupapi/ssh_known_hosts -o BatchMode=yes root@192.168.0.50 zfs snapshot "datapool/silva/files@$snap"
 # keep the 10 newest deploy snapshots on both sides
 pct listsnapshot 119 | grep -o 'deploy[0-9]\{14\}[A-Za-z0-9_]*' | sort | head -n -10 | xargs -r -n1 pct delsnapshot 119
-ssh -o BatchMode=yes root@192.168.0.50 \
+ssh -o HostKeyAlias=chupapi -o UserKnownHostsFile=/etc/pve/nodes/chupapi/ssh_known_hosts -o BatchMode=yes root@192.168.0.50 \
   "zfs list -H -t snapshot -o name -s creation datapool/silva/files | grep '@deploy' | head -n -10 | xargs -r -n1 zfs destroy"
 echo "$token $snap" > "$dir/.snapshot-done"
 chmod 644 "$dir/.snapshot-done"
@@ -655,7 +662,7 @@ systemctl is-active silva-snapshot.path
 echo test-1 > /var/lib/silva-deploy/.snapshot-request; sleep 10
 cat /var/lib/silva-deploy/.snapshot-done
 pct listsnapshot 119
-ssh root@192.168.0.50 zfs list -t snapshot -o name datapool/silva/files | grep deploy
+ssh -o HostKeyAlias=chupapi -o UserKnownHostsFile=/etc/pve/nodes/chupapi/ssh_known_hosts root@192.168.0.50 zfs list -t snapshot -o name datapool/silva/files | grep deploy
 ```
 
 `.snapshot-done` holds `test-1 deploy<timestamp>_test`; the snapshot is
@@ -683,7 +690,7 @@ pct listsnapshot 119
 SNAP=deploy20261210093000_abc1234
 pct stop 119
 pct rollback 119 "$SNAP"
-ssh root@192.168.0.50 zfs rollback -r "datapool/silva/files@$SNAP"
+ssh -o HostKeyAlias=chupapi -o UserKnownHostsFile=/etc/pve/nodes/chupapi/ssh_known_hosts root@192.168.0.50 zfs rollback -r "datapool/silva/files@$SNAP"
 pct start 119
 ```
 

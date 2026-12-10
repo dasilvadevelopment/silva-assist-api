@@ -1,0 +1,59 @@
+# Every push to `development`: run the tests on GitHub, then deploy to the
+# silva LXC (CT 119) through the self-hosted runner that runs there.
+# Setup: INSTALL.md → "4. Deploy user and GitHub runner".
+name: Test and deploy
+
+on:
+  push:
+    branches: [development]
+  # "Run workflow" button in the Actions tab (e.g. the first deploy).
+  workflow_dispatch:
+
+# One deploy at a time; a newer push waits for the running one.
+concurrency:
+  group: deploy-silva
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: silva
+          POSTGRES_PASSWORD: silva
+          POSTGRES_DB: silva
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U silva -d silva"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgresql+asyncpg://silva:silva@localhost:5432/silva
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.13"
+          enable-cache: true
+      - name: Install
+        run: uv sync --frozen
+      - name: Tests
+        run: uv run pytest -q
+
+  deploy:
+    needs: test
+    # The runner inside CT 119 (label "silva"); it only connects outwards
+    # to GitHub, nothing on the tailnet is opened up.
+    runs-on: [self-hosted, silva]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Put the code in /opt/silva/api (keeps .env)
+        run: rsync -a --delete --exclude .git --exclude .env --exclude data/ ./ /opt/silva/api/
+      - name: Build, migrate and restart
+        run: sh /opt/silva/api/scripts/deploy.sh "${GITHUB_SHA::7}"
