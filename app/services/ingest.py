@@ -14,6 +14,8 @@ import base64
 import hashlib
 import json
 import logging
+import re
+from datetime import date
 from pathlib import Path
 
 from pydantic import ValidationError
@@ -23,8 +25,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.config import get_settings
 from app.core.llm import LLMUpstreamError, chat_completion
 from app.models.files import File, FileChunk, FileStatus
-from app.schemas.files import ExtractionResult
-from app.services import categories, embeddings, extract, images, storage
+from app.schemas.files import CategoryOption, ExtractionResult
+from app.services import categories as categories_service
+from app.services.categories import CategoryIndex
+from app.services import embeddings, extract, images, storage
+from app.services import suggestions
 from app.services.chunking import build_searchable_text, chunk_text
 
 logger = logging.getLogger(__name__)
@@ -35,13 +40,15 @@ logger = logging.getLogger(__name__)
 
 CLASSIFY_SYSTEM_PROMPT = """\
 You analyse documents and photos (bills, receipts, invoices, manuals, \
-photos). Documents are mostly Dutch, sometimes English.
+photos, notes, ...) and decide where to file them. Documents are mostly \
+Dutch, sometimes English.
 
-Return ONLY a JSON object with these fields:
-- "category": the document's category — see the category rules below
-- "confidence": number between 0 and 1
-- "category_description": one-line description of the category, ONLY \
-when you propose a new category; otherwise null
+Return ONLY a JSON object with ALL of these fields, in this order:
+- "transcription": the FULL verbatim text of the document exactly as \
+printed — every line item, amount, date and address, one per line. \
+Never summarise it and NEVER leave it empty when the document shows \
+any text; use "" only for photos without any visible text.
+- "language": the document's language code (e.g. "nl", "en")
 - "merchant": the business or person that issued the document, or null
 - "city": the city on the document, or null
 - "address": the full address if visible, or null
@@ -51,23 +58,70 @@ when you propose a new category; otherwise null
 - "line_items": array of {{"name": str, "qty": number, "price": number}}, or []
 - "vat": the VAT amount as a number, or null
 - "payment_method": e.g. "pin", "cash", "ideal", or null
+- "due_kind": "payment" when the document asks to pay by a date (an \
+invoice, a fine, a bill with a "betalen vóór" / "due" date), \
+"appointment" for an appointment or event the user must attend, \
+"deadline" for any other date by which the user must act; otherwise null
+- "due_date": that date as YYYY-MM-DD, or null. Only a date printed on \
+the document — never the document date itself, never a guess.
+- "due_time": the appointment's start time as HH:MM, or null
+- "due_title": a short todo/calendar title for it in the document's \
+language (e.g. "Factuur Eneco betalen", "Tandarts"), or null
 - "summary": 1-2 sentences describing the document
-- "transcription": the FULL verbatim text of the document exactly as \
-printed — every line item, amount, date and address, one per line. \
-Never summarise it and NEVER leave it empty when the document shows \
-any text; use "" only for photos without any visible text.
 - "tags": array of at most 8 short lowercase tags
-- "language": the document's language code (e.g. "nl", "en")
+- "category_path": where to file the document — see the category rules
+- "confidence": how sure you are of category_path, between 0 and 1
+- "category_description": one-line description of category_path, ONLY \
+when it is a NEW path; otherwise null
+- "question": one short question to the user when you need their input \
+(see below); otherwise null
+- "options": 2-4 concrete choices when you ask a question; otherwise []. \
+Each option is {{"path": category path, "is_new": true when the path is \
+not in the tree below, "description": one-line description of the \
+(new) category or null, "parent_description": one-line description of \
+a NEW top-level category above a new subcategory, otherwise null}}
 
-Existing categories:
+Fill in merchant, city, date and amounts from the document whenever \
+they are visible — the category decision does not replace them.
+
+Category tree (path: description):
 {categories}
 
 Category rules:
-- Reuse an existing category whenever one fits (e.g. a restaurant bill \
-belongs in "bills", a shop receipt in "receipts").
-- Only propose a NEW category when none of the existing ones fits: use \
-a lowercase, plural name (e.g. "wedding-invites") and describe it in \
-one line in "category_description".
+- A category path is "<category>" followed by as many "/<subcategory>" \
+levels as make it precise (at most five levels in total), lowercase, \
+hyphens instead of spaces.
+- The user may add a note to the upload (shown as "Note from the \
+user"). It is the STRONGEST hint and overrides your own guess. A note \
+often names a context — work, a trip, a project, a person — which \
+becomes a folder level under the matching top-level category, with the \
+document type below it: note "work dinner" on a restaurant bill → \
+"bills/work/restaurant"; note "work lunch" → also \
+"bills/work/restaurant"; note "holiday Portugal" on a restaurant bill → \
+"bills/holiday-portugal/restaurant". Reuse existing paths that match the \
+note (e.g. an existing "bills/work/restaurant"). When the note makes \
+the path unambiguous, do NOT ask a question, even if the path is new.
+- Whenever there is possible confusion — several plausible folders, a \
+note that could mean different things, or no clear fit — ASK with \
+concrete options instead of deciding yourself.
+- Always prefer an existing path, and the most specific existing \
+subcategory that fits (a restaurant bill → "bills/restaurant").
+- When no existing path fits well, propose a NEW one. A new subcategory \
+under an existing top-level category is better than a new top-level \
+category.
+- There is NO catch-all folder: never use "other", "misc", "overig" or \
+similar. When nothing fits, propose a sensible new folder (a D&D \
+character sheet → "dnd/characters", new) and ASK, with 2-4 concrete \
+options.
+- Without a clear note, ask a question when you are unsure, or when \
+your best fit is a new category or subcategory: "question" is ONE short sentence to the user, \
+in the document's language or English, and "options" are 2-4 concrete \
+paths including your category_path. Example: "This looks like a \
+restaurant bill. Put it in bills/restaurant, or make a separate \
+top-level folder restaurant?" → options "bills/restaurant" (is_new \
+false) and "restaurant" (is_new true).
+- When you are sure and category_path exists: "question": null and \
+"options": [].
 
 Other rules:
 - Only use what is visible in the document.
@@ -75,73 +129,256 @@ Other rules:
 - Never guess a city. If no city is visible, return null.
 """
 
-# JSON schema sent as response_format. Pydantic validates the response, so
-# this only needs to constrain the shape loosely (category stays a string;
-# the allowed-category check happens in validate_extraction against the
-# categories table).
-CLASSIFY_JSON_SCHEMA = {
+# JSON schema sent as response_format. Every property is *required*
+# (nullable where it may be empty): the LLM server turns the schema into a
+# grammar in which optional properties may simply be skipped, and with
+# images the model then drops merchant, city, date and total. The order is
+# deliberate too — transcribe and extract first, then decide where the
+# document goes, so the category decision is grounded in what was read.
+# Pydantic validates the response; paths are checked against the category
+# tree in validate_extraction.
+_OPTION_SCHEMA = {
     "type": "object",
     "properties": {
-        "category": {"type": "string"},
-        "confidence": {"type": "number"},
-        "category_description": {"type": ["string", "null"]},
-        "merchant": {"type": ["string", "null"]},
-        "city": {"type": ["string", "null"]},
-        "address": {"type": ["string", "null"]},
-        "document_date": {"type": ["string", "null"]},
-        "total_amount": {"type": ["number", "null"]},
-        "currency": {"type": ["string", "null"]},
-        "line_items": {"type": "array", "items": {"type": "object"}},
-        "vat": {"type": ["number", "null"]},
-        "payment_method": {"type": ["string", "null"]},
-        "summary": {"type": ["string", "null"]},
-        "transcription": {"type": "string"},
-        "tags": {"type": "array", "items": {"type": "string"}},
-        "language": {"type": ["string", "null"]},
+        "path": {"type": "string"},
+        "is_new": {"type": "boolean"},
+        "description": {"type": ["string", "null"]},
+        "parent_description": {"type": ["string", "null"]},
     },
-    "required": ["category", "confidence", "transcription"],
+    "required": ["path", "is_new", "description", "parent_description"],
 }
+_CLASSIFY_PROPERTIES = {
+    "transcription": {"type": "string"},
+    "language": {"type": ["string", "null"]},
+    "merchant": {"type": ["string", "null"]},
+    "city": {"type": ["string", "null"]},
+    "address": {"type": ["string", "null"]},
+    "document_date": {"type": ["string", "null"]},
+    "total_amount": {"type": ["number", "null"]},
+    "currency": {"type": ["string", "null"]},
+    "line_items": {"type": "array", "items": {"type": "object"}},
+    "vat": {"type": ["number", "null"]},
+    "payment_method": {"type": ["string", "null"]},
+    "due_kind": {"type": ["string", "null"]},
+    "due_date": {"type": ["string", "null"]},
+    "due_time": {"type": ["string", "null"]},
+    "due_title": {"type": ["string", "null"]},
+    "summary": {"type": ["string", "null"]},
+    "tags": {"type": "array", "items": {"type": "string"}},
+    "category_path": {"type": "string"},
+    "confidence": {"type": "number"},
+    "category_description": {"type": ["string", "null"]},
+    "question": {"type": ["string", "null"]},
+    "options": {"type": "array", "items": _OPTION_SCHEMA},
+}
+CLASSIFY_JSON_SCHEMA = {
+    "type": "object",
+    "properties": _CLASSIFY_PROPERTIES,
+    "required": list(_CLASSIFY_PROPERTIES),
+}
+
+#: Options shown to the user per question.
+MAX_OPTIONS = 4
+#: Catch-all paths the model may still try; they become a question instead.
+CATCH_ALL_PATHS = frozenset({"other", "misc", "miscellaneous", "overig", "overige", "diversen"})
+#: The question asked when the model had no usable folder for a file.
+NO_FOLDER_QUESTION = "Where should this file go?"
 
 
 class IngestError(RuntimeError):
     """Raised when a file cannot be processed; stored in files.error."""
 
 
-def validate_extraction(raw: dict, categories: list[str]) -> ExtractionResult:
-    """Validate the LLM's JSON against the extraction schema.
+def _clean(text: str | None) -> str | None:
+    text = (text or "").strip()
+    return text or None
 
-    ``categories`` is the current list of category names from the
-    database. A category that is not in the list is kept as a *proposal*
-    when the model also supplied a ``category_description`` (the caller
-    then files the file as ``needs_review``); unknown categories without
-    a description are remapped to "other" rather than failing the file.
+
+DUE_KINDS = ("payment", "appointment", "deadline")
+
+
+def _clean_due(raw: dict) -> dict:
+    """Drop unusable due fields instead of failing the whole extraction."""
+    if not isinstance(raw, dict):
+        return raw
+    raw = dict(raw)
+    kind = str(raw.get("due_kind") or "").strip().lower()
+    raw["due_kind"] = kind if kind in DUE_KINDS else None
+    try:
+        raw["due_date"] = date.fromisoformat(str(raw.get("due_date") or "").strip()[:10])
+    except ValueError:
+        raw["due_date"] = None
+    time_text = str(raw.get("due_time") or "").strip()
+    raw["due_time"] = time_text if re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", time_text) else None
+    if raw["due_date"] is None or raw["due_kind"] is None:
+        raw["due_kind"] = raw["due_date"] = raw["due_time"] = None
+    raw["due_title"] = _clean(raw.get("due_title")) if raw["due_date"] else None
+    return raw
+
+
+def validate_extraction(raw: dict, index: CategoryIndex) -> ExtractionResult:
+    """Validate the LLM's JSON and normalise it against the category tree.
+
+    - ``category_path`` and every option path are normalised to
+      ``slug[/slug]``. There is no catch-all folder: an unusable path or
+      ``other``/``misc``… becomes a question with concrete options (the
+      model's own, else the top-level folders), so the user decides.
+    - Options are de-duplicated, capped at ``MAX_OPTIONS`` and their
+      ``is_new`` flag is recomputed from the tree (the model's own claim
+      is not trusted).
+    - A new ``category_path`` is always among the options, carrying the
+      proposed description, so answering with it can create it.
     """
+    raw = _clean_due(raw)
     try:
         result = ExtractionResult.model_validate(raw)
     except ValidationError as exc:
         raise IngestError(f"LLM extraction did not match the schema: {exc}") from exc
 
-    # Normalise so category names are safe directory names too.
-    normalized = storage.slugify(result.category)
-    if normalized:
-        result.category = normalized
+    try:
+        result.category_path = categories_service.normalize_path(result.category_path)
+    except categories_service.InvalidCategoryPath:
+        logger.warning("LLM returned unusable category %r; asking", result.category_path)
+        result.category_path = ""
+    if _is_catch_all(result.category_path):
+        # No catch-all folder: the user picks one. Take the model's best
+        # concrete option as the proposal, or the top-level folders.
+        result.question = result.question or NO_FOLDER_QUESTION
+        concrete = []
+        for option in result.options:
+            try:
+                path = categories_service.normalize_path(option.path)
+            except categories_service.InvalidCategoryPath:
+                continue
+            if not _is_catch_all(path):
+                concrete.append(path)
+        fallback = [
+            info.path for info in index.top_level() if not _is_catch_all(info.path)
+        ]
+        if not concrete and not fallback:
+            fallback = ["documents"]
+        result.category_path = (concrete or fallback)[0]
+        if not concrete:
+            result.options = [
+                CategoryOption(path=path, is_new=path not in index)
+                for path in fallback[:MAX_OPTIONS]
+            ]
 
-    if result.category not in categories:
-        if result.category_description and result.category_description.strip():
-            logger.info("LLM proposed new category %r", result.category)
-        else:
-            logger.warning(
-                "LLM returned unknown category %r without a description; "
-                "remapping to 'other'",
-                result.category,
+    is_new = result.category_path not in index
+    result.category_description = _clean(result.category_description) if is_new else None
+    result.question = _clean(result.question)
+
+    options: list[CategoryOption] = []
+    seen: set[str] = set()
+    for option in result.options:
+        try:
+            path = categories_service.normalize_path(option.path)
+        except categories_service.InvalidCategoryPath:
+            continue
+        if path in seen or _is_catch_all(path):
+            continue
+        seen.add(path)
+        new = path not in index
+        parent_new = new and "/" in path and _parent_of(path) not in index
+        options.append(
+            CategoryOption(
+                path=path,
+                is_new=new,
+                description=_clean(option.description) if new else None,
+                parent_description=_clean(option.parent_description) if parent_new else None,
             )
-            result.category = "other"
-    else:
-        # The description is only meaningful for proposals.
-        result.category_description = None
+        )
+
+    if result.category_path not in seen and (is_new or result.question):
+        options.insert(
+            0,
+            CategoryOption(
+                path=result.category_path,
+                is_new=is_new,
+                description=result.category_description,
+            ),
+        )
+    elif is_new:
+        # Keep the proposed description on the option that creates it.
+        for option in options:
+            if option.path == result.category_path and not option.description:
+                option.description = result.category_description
+    # A new folder directly above a new subfolder: borrow the description
+    # of the parent's own option when the model did not repeat it.
+    descriptions = {option.path: option.description for option in options}
+    for option in options:
+        parent = _parent_of(option.path)
+        if option.is_new and parent and parent not in index:
+            option.parent_description = option.parent_description or descriptions.get(parent)
+    result.options = options[:MAX_OPTIONS]
 
     result.tags = result.tags[:8]
     return result
+
+
+def _is_catch_all(path: str) -> bool:
+    """``other``, ``misc`` … (or nothing at all): not a real folder."""
+    return not path or categories_service.top_level_of(path) in CATCH_ALL_PATHS
+
+
+def review_reason(
+    extraction: ExtractionResult,
+    index: CategoryIndex,
+    min_confidence: float,
+    caption: str | None = None,
+) -> str | None:
+    """Why a file needs the user's input, or ``None`` to file it directly.
+
+    Needs input when the model asked a question or confidence is below
+    ``min_confidence``. A new path needs input too, unless the user's note
+    (``caption``) led to it: then the folders are created without asking.
+    """
+    if extraction.question:
+        return "the classifier asked a question"
+    if extraction.confidence < min_confidence:
+        return f"confidence {extraction.confidence:.2f} < {min_confidence:.2f}"
+    if extraction.category_path not in index and not (caption and caption.strip()):
+        return f"proposed new category {extraction.category_path!r}"
+    return None
+
+
+def _parent_of(path: str) -> str | None:
+    """The path directly above ``path`` (``None`` for a top level)."""
+    return path.rsplit("/", 1)[0] if "/" in path else None
+
+
+def new_path_descriptions(extraction: ExtractionResult) -> tuple[str | None, str | None]:
+    """(leaf, parent) descriptions for creating ``extraction.category_path``."""
+    option = next((o for o in extraction.options if o.path == extraction.category_path), None)
+    leaf = extraction.category_description or (option.description if option else None)
+    parent = option.parent_description if option else None
+    if parent is None:
+        above = _parent_of(extraction.category_path)
+        parent = next((o.description for o in extraction.options if o.path == above), None)
+    return leaf, parent
+
+
+def ensure_question(extraction: ExtractionResult) -> tuple[str, list[CategoryOption]]:
+    """The question + options stored on a file that needs the user's input.
+
+    Uses the model's own question when it asked one; otherwise phrases a
+    short English one around the chosen path. The chosen path is always
+    an option.
+    """
+    options = list(extraction.options)
+    if not any(option.path == extraction.category_path for option in options):
+        # validate_extraction already added a *new* chosen path, so this
+        # one exists (the low-confidence case).
+        options.insert(0, CategoryOption(path=extraction.category_path, is_new=False))
+    if extraction.question:
+        return extraction.question, options[:MAX_OPTIONS]
+    chosen = next(option for option in options if option.path == extraction.category_path)
+    question = (
+        f"Create a new folder {chosen.path} for this file?"
+        if chosen.is_new
+        else f"Not sure where this belongs. File it under {chosen.path}?"
+    )
+    return question, options[:MAX_OPTIONS]
 
 
 def resolve_extracted_text(text: str | None, extraction: ExtractionResult) -> str:
@@ -159,19 +396,21 @@ async def classify_with_retry(
     text: str | None,
     image_bytes: bytes | None,
     mime_hint: str | None,
-    categories: dict[str, str] | None = None,
+    index: CategoryIndex | None = None,
+    caption: str | None = None,
 ) -> dict:
     """Run the classification LLM call, retrying once on invalid JSON.
 
-    ``categories`` maps the current category names to their descriptions
-    (from the database); when omitted the configured CATEGORIES setting
-    is used. Any upstream failure raises ``IngestError`` immediately; the
+    ``index`` is the live category tree (rendered into the prompt with
+    descriptions); when omitted the configured CATEGORIES setting is
+    used. ``caption`` is the user's note on the upload (e.g. "work
+    dinner"), passed to the model as the strongest filing hint. Any upstream failure raises ``IngestError`` immediately; the
     file then fails with the error message and can be reprocessed later.
     """
     settings = get_settings()
-    if categories is None:
-        categories = {name: "" for name in settings.category_list}
-    messages = _build_classify_messages(text, image_bytes, mime_hint, categories)
+    if index is None:
+        index = CategoryIndex.from_names(settings.category_list)
+    messages = _build_classify_messages(text, image_bytes, mime_hint, index, caption)
     last_error: Exception | None = None
 
     for attempt in (1, 2):
@@ -202,15 +441,16 @@ def _build_classify_messages(
     text: str | None,
     image_bytes: bytes | None,
     mime_hint: str | None,
-    categories: dict[str, str],
+    index: CategoryIndex,
+    caption: str | None = None,
 ) -> list[dict]:
     """Build the chat messages for classification (text and/or image)."""
     settings = get_settings()
-    listing = "\n".join(
-        f"- {name}: {description}" if description else f"- {name}"
-        for name, description in categories.items()
-    )
-    system = CLASSIFY_SYSTEM_PROMPT.format(categories=listing)
+    system = CLASSIFY_SYSTEM_PROMPT.format(categories=index.describe_for_prompt())
+    body = text or "Analyse this document."
+    note = (caption or "").strip()
+    if note:
+        body = f'Note from the user about this file: "{note}"\n\n{body}'
 
     user_content: str | list
     if image_bytes is not None and settings.llm_vision_enabled:
@@ -218,11 +458,11 @@ def _build_classify_messages(
         b64 = base64.b64encode(image_bytes).decode("ascii")
         mime = mime_hint or "image/jpeg"
         user_content = [
-            {"type": "text", "text": text or "Analyse this document."},
+            {"type": "text", "text": body},
             {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
         ]
     else:
-        user_content = text or "Analyse this document."
+        user_content = body
 
     return [
         {"role": "system", "content": system},
@@ -393,14 +633,14 @@ async def _run_pipeline(session_factory: async_sessionmaker[AsyncSession], file_
         if file_record is None:
             return
         source_path = _stored_path(file_record)
-        storage_root = settings.storage_path
         data = await asyncio.to_thread(source_path.read_bytes)
         mime_type = file_record.mime_type
-        known_categories = await categories.category_map(session)
-        if not known_categories:
-            # Database unreachable or empty table: fall back to the
-            # configured list so classification can still run.
-            known_categories = {name: "" for name in settings.category_list}
+        caption = file_record.caption
+        index = await categories_service.load_index(session)
+        if not len(index):
+            # Empty table: fall back to the configured list so
+            # classification can still run.
+            index = categories_service.CategoryIndex.from_names(settings.category_list)
         logger.info(
             "Ingest %s: processing %s (%d bytes)", file_id, file_record.original_filename, len(data)
         )
@@ -438,66 +678,72 @@ async def _run_pipeline(session_factory: async_sessionmaker[AsyncSession], file_
         image_bytes = None
 
     # 3. Classify and extract structured data (one LLM call). The model
-    # sees the live category list and may reuse or propose categories.
-    raw = await classify_with_retry(text, image_bytes, mime_type, known_categories)
-    extraction = validate_extraction(raw, list(known_categories))
-    is_proposal = extraction.category not in known_categories
+    # sees the live category tree and may reuse a path, propose a new one
+    # or ask the user a question.
+    raw = await classify_with_retry(text, image_bytes, mime_type, index, caption)
+    extraction = validate_extraction(raw, index)
+    reason = review_reason(extraction, index, settings.classify_min_confidence, caption)
+    needs_review = reason is not None
     logger.info(
-        "Ingest %s: classified as %s (confidence %.2f, city=%r, merchant=%r%s)",
+        "Ingest %s: classified as %s (confidence %.2f, city=%r, merchant=%r)%s",
         file_id,
-        extraction.category,
+        extraction.category_path,
         extraction.confidence,
         extraction.city,
         extraction.merchant,
-        " — PROPOSED NEW CATEGORY" if is_proposal else "",
+        f" — needs input: {reason}" if reason else "",
     )
 
-    # 4. Organise: move out of _inbox unless confidence is too low or the
-    # model proposed a new category (a human has to approve that first).
-    needs_review = is_proposal or extraction.confidence < settings.classify_min_confidence
+    # 4. Organise: file it, or keep it in _inbox with a question for the
+    # user (it is still indexed below, so it stays searchable).
+    question, options = ensure_question(extraction) if needs_review else (None, [])
     # Images have no text layer: the model's verbatim transcription is the
     # extracted text, so full-text search also covers the line items.
     extracted_text = resolve_extracted_text(text, extraction)
-    searchable = build_searchable_text(extraction, extracted_text)
+    searchable = build_searchable_text(extraction, extracted_text, caption)
 
     async with session_factory() as session:
-        updates: dict = {
-            "category": extraction.category,
-            "location_city": extraction.city,
-            "merchant": extraction.merchant,
-            "document_date": extraction.document_date,
-            "total_amount": extraction.total_amount,
-            "currency": extraction.currency,
-            "extracted_text": extracted_text,
-            "extracted_data": extraction.model_dump(mode="json"),
-            "summary": extraction.summary,
-            "tags": extraction.tags,
-            "confidence": extraction.confidence,
-        }
+        file_record = await session.get(File, file_id)
+        if file_record is None:
+            return
+        file_record.category = extraction.category_path
+        file_record.location_city = extraction.city
+        file_record.merchant = extraction.merchant
+        file_record.document_date = extraction.document_date
+        file_record.total_amount = extraction.total_amount
+        file_record.currency = extraction.currency
+        file_record.extracted_text = extracted_text
+        file_record.extracted_data = extraction.model_dump(mode="json")
+        file_record.summary = extraction.summary
+        file_record.tags = extraction.tags
+        file_record.confidence = extraction.confidence
+        file_record.question = question
+        file_record.options = [option.model_dump() for option in options] or None
 
         if needs_review:
-            # Keep the file in _inbox, but it still gets indexed below so
-            # it is searchable while waiting for a human to correct it.
-            reason = (
-                f"proposed new category {extraction.category!r}"
-                if is_proposal
-                else f"confidence {extraction.confidence:.2f} < {settings.classify_min_confidence:.2f}"
-            )
-            logger.info("Ingest %s: %s — keeping in _inbox for review", file_id, reason)
+            logger.info("Ingest %s: asking %r — keeping it where it is", file_id, question)
         else:
-            target_dir = storage.build_target_dir(
-                storage_root, extraction.category, extraction.city
-            )
+            if extraction.category_path not in index:
+                # The user's note named a folder that does not exist yet
+                # (e.g. "work dinner" -> bills/work/restaurant): create it.
+                leaf, parent = new_path_descriptions(extraction)
+                await categories_service.ensure_path(
+                    session,
+                    extraction.category_path,
+                    description=leaf,
+                    parent_description=parent,
+                    fallback_description=f'Created from your note "{caption}"',
+                )
+                index = await categories_service.load_index(session)
             stem = storage.build_file_stem(
-                extraction.document_date, extraction.merchant, extraction.total_amount
+                extraction.document_date,
+                extraction.merchant,
+                extraction.total_amount,
+                fallback=Path(file_record.original_filename).stem,
             )
-            suffix = Path(file_record.stored_path).suffix
-            target = storage.unique_path(target_dir, stem, suffix)
-            await asyncio.to_thread(storage.atomic_move, source_path, target)
-            updates["stored_path"] = target.relative_to(storage_root).as_posix()
-            logger.info("Ingest %s: filed to %s", file_id, updates["stored_path"])
+            await categories_service.place_file(file_record, index, new_stem=stem)
+            logger.info("Ingest %s: filed to %s", file_id, file_record.stored_path)
 
-        await session.execute(update(File).where(File.id == file_id).values(**updates))
         await session.commit()
 
     # 5. Index: embed chunks for search (also for needs_review files, so
@@ -517,6 +763,13 @@ async def _run_pipeline(session_factory: async_sessionmaker[AsyncSession], file_
     logger.info(
         "Ingest %s: finished (status=%s)", file_id, "needs_review" if needs_review else "done"
     )
+
+    # 7. A payment deadline or appointment on the document becomes a
+    # suggestion (todo / calendar entry) the user can confirm in the app.
+    try:
+        await suggestions.suggest_from_extraction(session_factory, file_id, extraction)
+    except Exception:
+        logger.exception("Ingest %s: could not create a deadline suggestion", file_id)
 
 
 async def _index_file(
@@ -552,7 +805,8 @@ async def reindex_file(session_factory: async_sessionmaker[AsyncSession], file_i
         merged = dict(file_record.extracted_data or {})
         merged.setdefault("transcription", "")
         if file_record.category:
-            merged["category"] = file_record.category
+            merged.pop("category", None)
+            merged["category_path"] = file_record.category
         if file_record.location_city:
             merged["city"] = file_record.location_city
         if file_record.merchant:
@@ -560,5 +814,7 @@ async def reindex_file(session_factory: async_sessionmaker[AsyncSession], file_i
         if file_record.document_date:
             merged["document_date"] = file_record.document_date.isoformat()
         extraction = ExtractionResult.model_validate(merged)
-        searchable = build_searchable_text(extraction, file_record.extracted_text or "")
+        searchable = build_searchable_text(
+            extraction, file_record.extracted_text or "", file_record.caption
+        )
     await _index_file(session_factory, file_id, searchable)

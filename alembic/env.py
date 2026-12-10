@@ -11,13 +11,15 @@ from sqlalchemy import pool
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from app.core.config import get_settings
+import app.models  # noqa: F401  (registers every table on the metadata)
 from app.models.files import Base
 
 # Alembic Config object, as described in the alembic.ini file.
 config = context.config
 
-# Interpret the config file for Python logging.
-if config.config_file_name is not None:
+# Interpret the config file for Python logging (skipped when the caller,
+# e.g. the migration tests, sets configure_logger=False).
+if config.config_file_name is not None and config.attributes.get("configure_logger", True):
     import logging.config
 
     logging.config.fileConfig(config.config_file_name)

@@ -15,7 +15,7 @@ import asyncio
 import logging
 import uuid
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.files import File, FileChunk, FileStatus
@@ -35,7 +35,13 @@ def _filter_conditions(filters: FileFilter | None) -> list:
     if filters is None:
         return conditions
     if filters.category:
-        conditions.append(File.category == filters.category)
+        # A top-level category also matches its subcategories.
+        conditions.append(
+            or_(
+                File.category == filters.category,
+                File.category.startswith(f"{filters.category}/", autoescape=True),
+            )
+        )
     if filters.city:
         conditions.append(File.location_city == filters.city)
     if filters.date_from:

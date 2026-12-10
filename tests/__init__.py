@@ -1,1 +1,1 @@
-"""Test suite for the Silva Assist API."""
+"""Test suite for the Silva API."""

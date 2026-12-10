@@ -44,11 +44,11 @@ class TestBuildFileStem:
 
 class TestBuildTargetDir:
     def test_city(self) -> None:
-        path = storage.build_target_dir(Path("/data/files"), "bills", "Amsterdam")
+        path = storage.build_target_dir(Path("/data/files"), "bills", "Amsterdam", True)
         assert path == Path("/data/files/bills/amsterdam")
 
     def test_unknown_city(self) -> None:
-        path = storage.build_target_dir(Path("/data/files"), "receipts", None)
+        path = storage.build_target_dir(Path("/data/files"), "receipts", None, True)
         assert path == Path("/data/files/receipts/unknown-location")
 
 
@@ -74,3 +74,14 @@ class TestAtomicMove:
         assert result == target
         assert target.read_bytes() == b"data"
         assert not source.exists()
+
+class TestFallbackStem:
+    def test_original_filename_when_no_date_and_no_merchant(self) -> None:
+        stem = storage.build_file_stem(None, None, None, fallback="DnD Character Sheet")
+        assert stem == "dnd-character-sheet"
+
+    def test_fallback_ignored_when_there_is_a_date_or_merchant(self) -> None:
+        assert storage.build_file_stem(None, "AH", None, fallback="x") == "unknown-date_ah"
+
+    def test_no_usable_fallback_keeps_the_placeholders(self) -> None:
+        assert storage.build_file_stem(None, None, None, fallback="!!!") == "unknown-date_unknown"

@@ -11,15 +11,18 @@ from typing import Any
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     Computed,
     Date,
     DateTime,
     Float,
     ForeignKey,
+    Identity,
     Integer,
     Numeric,
     String,
     Text,
+    false,
     func,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TSVECTOR, UUID
@@ -35,16 +38,32 @@ class Base(DeclarativeBase):
 
 
 class Category(Base):
-    """A document category the classifier may assign.
+    """A node in the category tree (up to 5 levels) the classifier files into.
 
-    Seeded from the ``CATEGORIES`` setting at startup; the user can add,
-    rename and remove categories through ``/api/categories``.
+    Top-level categories (``parent_id`` is null) come from the
+    ``CATEGORIES`` setting plus whatever the user creates; each may have
+    subcategories one level down. ``path`` is the denormalised
+    ``<category>`` or ``<category>/<subcategory>`` string that
+    ``files.category`` stores and the folder layout on disk follows; the
+    category service keeps it in step on rename/move.
+
+    ``use_location`` only matters on top-level nodes: when set, files are
+    stored under an extra ``<city>`` directory below the (sub)category.
     """
 
     __tablename__ = "categories"
 
-    name: Mapped[str] = mapped_column(String(64), primary_key=True)
+    id: Mapped[int] = mapped_column(Integer, Identity(), primary_key=True)
+    parent_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("categories.id", ondelete="RESTRICT"), index=True
+    )
+    name: Mapped[str] = mapped_column(String(64))
+    # "bills" or "bills/restaurant": what files.category stores.
+    path: Mapped[str] = mapped_column(String(330), unique=True)
     description: Mapped[str] = mapped_column(Text, default="")
+    use_location: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false()
+    )
 
 
 class FileStatus(str, enum.Enum):
@@ -71,7 +90,8 @@ class File(Base):
     # Unique hash of the stored bytes, used for deduplication.
     sha256: Mapped[str] = mapped_column(String(64), unique=True, index=True)
 
-    category: Mapped[str | None] = mapped_column(String(64), index=True)
+    # Category path: "bills" or "bills/restaurant" (see Category.path).
+    category: Mapped[str | None] = mapped_column(String(330), index=True)
     location_city: Mapped[str | None] = mapped_column(String(128), index=True)
     merchant: Mapped[str | None] = mapped_column(String(256))
     document_date: Mapped[date | None] = mapped_column(Date, index=True)
@@ -89,6 +109,14 @@ class File(Base):
     )
     error: Mapped[str | None] = mapped_column(Text)
     confidence: Mapped[float | None] = mapped_column(Float)
+    # The user's own note on the upload ("work dinner"): the strongest
+    # classification hint, and part of the searchable text.
+    caption: Mapped[str | None] = mapped_column(Text)
+    # Open classifier question for needs_review files ("Put it in
+    # bills/restaurant, or a new top-level folder restaurant?") and its
+    # options: [{"path", "is_new", "description", "parent_description"}].
+    question: Mapped[str | None] = mapped_column(Text)
+    options: Mapped[list[dict[str, Any]] | None] = mapped_column(JSONB)
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()

@@ -1,6 +1,10 @@
-# Silva Assist API
+# Silva API
 
-FastAPI backend service for Silva Assist.
+FastAPI backend service for Silva.
+
+This README covers development on the laptop. To run it permanently on
+the homelab (CT 119 on chupapi, `https://silva.taile3e54e.ts.net`), see
+[INSTALL.md](INSTALL.md).
 
 ## Prerequisites
 
@@ -32,6 +36,40 @@ uv run uvicorn app.main:app --reload
 On first startup the API also downloads the embedding model
 (`intfloat/multilingual-e5-large`, ~2 GB) used for RAG search.
 
+## Login
+
+Single user. Every endpoint except `/health` and `/api/auth/login`
+needs `Authorization: Bearer <token>`. Set it up once:
+
+```bash
+uv run python scripts/hash_password.py      # asks username + password (twice, no echo)
+# -> writes AUTH_USERNAME and AUTH_PASSWORD_HASH into .env; restart the API
+#    (run it again to change the password; --print only prints the hash)
+```
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/auth/login -H 'Content-Type: application/json' \
+  -d '{"username": "kevin", "password": "...", "device": "laptop"}'
+# -> {"token": "silva_...", "token_type": "bearer", "username": "kevin"}
+curl -H "Authorization: Bearer silva_..." http://127.0.0.1:8000/api/files
+curl -X POST -H "Authorization: Bearer silva_..." http://127.0.0.1:8000/api/auth/logout   # revokes it
+curl -H "Authorization: Bearer silva_..." http://127.0.0.1:8000/api/auth/me
+```
+
+- Tokens are random, long-lived and stored only as SHA-256 hashes
+  (`api_tokens`); each login (device) gets its own, and logout revokes
+  just that one.
+- Failed logins: at most `AUTH_LOGIN_MAX_ATTEMPTS` per client per
+  `AUTH_LOGIN_WINDOW_SECONDS`, then `429` with `Retry-After`.
+- File bytes (`/api/files/{id}/content`) also open with the signed link in
+  each file's `content_url` (valid ~1–2 × `AUTH_CONTENT_LINK_MINUTES`),
+  so image previews and "Open original" need no header. Changing the
+  password (or `AUTH_SIGNING_KEY`) invalidates those links.
+- Without `AUTH_PASSWORD_HASH` nobody can log in (`503`) and everything
+  else answers `401`.
+- `/docs` stays reachable for development; use its **Authorize** button
+  with a token to try protected endpoints.
+
 ## Development with the app (phone over Tailscale)
 
 The Expo app (`../silva-assist-ui`) reaches the API over Tailscale, so
@@ -46,7 +84,7 @@ Windows Firewall: allow TCP 8000 **only from the Tailscale range**
 port stays closed on the LAN:
 
 ```powershell
-netsh advfirewall firewall add rule name="Silva Assist API (Tailscale)" dir=in action=allow protocol=TCP localport=8000 remoteip=100.64.0.0/10
+netsh advfirewall firewall add rule name="Silva API (Tailscale)" dir=in action=allow protocol=TCP localport=8000 remoteip=100.64.0.0/10
 ```
 
 The app reads its API base URL from `EXPO_PUBLIC_API_URL` in its local
@@ -72,8 +110,45 @@ Upload documents or photos to `POST /api/files` (multipart). The API
 stores the original in `STORAGE_ROOT/_inbox`, then a single background
 worker (concurrency 1, matching the LLM server's `-np 1`) extracts text
 via the LLM, classifies the document, files it under
-`STORAGE_ROOT/<category>/<city>/<date>_<merchant>_<total>.<ext>` and
+`STORAGE_ROOT/<category>[/<subcategory>…][/<city>]/<date>_<merchant>_<total>.<ext>` and
 indexes it for search.
+
+### Category tree and folder layout
+
+Categories form a tree of up to five levels — a top-level category
+and nested subcategories, e.g. `bills/restaurant`, `dnd/characters` or
+`bills/work/restaurant` —
+each with a one-line description the classifier sees. A top-level
+category's `use_location` flag decides whether files get a city folder:
+
+| `use_location` | Layout | Example |
+| --- | --- | --- |
+| true | `<category>/<subcategory…>/<city>/<file>` | `bills/work/restaurant/delft/…` |
+| false | `<category>/<subcategory…>/<file>` | `dnd/characters/…` |
+
+Without subcategories those levels are left out; the city folder always
+sits below the deepest category. Seeded: `bills`
+(per city) with `restaurant`, `groceries`, `energy`, `telecom`,
+`insurance`; `receipts` (per city); `invoices`, `documents`, `manuals`,
+`photos`, `other`.
+
+```bash
+curl http://127.0.0.1:8000/api/categories                    # the tree, with file counts
+curl -X POST http://127.0.0.1:8000/api/categories -H 'Content-Type: application/json' \
+  -d '{"name": "characters", "parent": "dnd", "description": "D&D character sheets"}'
+curl -X PATCH http://127.0.0.1:8000/api/categories/bills/energy -H 'Content-Type: application/json' \
+  -d '{"name": "utilities"}'                                  # rename (files move on disk)
+curl -X PATCH http://127.0.0.1:8000/api/categories/bills/energy -H 'Content-Type: application/json' \
+  -d '{"parent": null}'                                       # move to the top level
+curl -X PATCH http://127.0.0.1:8000/api/categories/dnd -H 'Content-Type: application/json' \
+  -d '{"use_location": true}'                                 # add a city level
+curl -X DELETE http://127.0.0.1:8000/api/categories/bills/telecom   # its files move up to bills
+```
+
+Every change that affects where files live moves them on disk in the
+same request (empty folders are pruned), so the folders always match the
+tree. `?category=bills` filters (list, search, stats) include its
+subcategories.
 
 ```bash
 curl -F "files=@bill.jpg" http://127.0.0.1:8000/api/files
@@ -90,12 +165,105 @@ curl -X POST http://127.0.0.1:8000/api/files/<id>/reprocess
 curl -X DELETE http://127.0.0.1:8000/api/files/<id>
 ```
 
-Files classified with confidence below `CLASSIFY_MIN_CONFIDENCE` stay in
-`_inbox` with status `needs_review` (still searchable); a `PATCH` with
-corrections moves them and marks them `done`. Failures keep the file in
+### Notes (captions)
+
+An upload can carry a note for all its files — `caption` in the
+multipart form — such as "work dinner" or "holiday Portugal". It is
+stored on the file (`caption`), added to its searchable text, and given
+to the classifier as the strongest hint for the folder: "work dinner" on
+a restaurant bill → `bills/work/restaurant`. Paths are made as precise
+as the note allows (up to five levels). When the note makes the folder
+clear, missing folders are created and the file is filed without a
+question; when it could mean several things, the classifier asks with
+options instead of guessing.
+
+```bash
+curl -F "files=@dinner.jpg" -F "caption=work dinner" http://127.0.0.1:8000/api/files
+# Add or change the note later and re-file ("" clears it):
+curl -X POST http://127.0.0.1:8000/api/files/<id>/reprocess \
+  -H 'Content-Type: application/json' -d '{"caption": "holiday Portugal"}'
+```
+
+### Clarifying questions
+
+The classifier sees the whole category tree with descriptions and
+returns a `category_path`. It always prefers an existing path, prefers a
+new subcategory over a new top-level category, and never falls back to
+`other` when a sensible new category can be proposed (a D&D character
+sheet → `dnd/characters`, new).
+
+A file **needs your input** when confidence is below
+`CLASSIFY_MIN_CONFIDENCE`, the chosen path is new, or the model asked a
+question. It then stays in `_inbox` with status `needs_review` (still
+indexed and searchable), carrying a `question` and 2–4 `options`:
+
+```json
+{"question": "This looks like a restaurant bill. Put it in bills/restaurant, or make a separate top-level folder restaurant?",
+ "options": [{"path": "bills/restaurant", "is_new": false, ...},
+             {"path": "restaurant", "is_new": true, "description": "Restaurant, café and bar bills", ...}]}
+```
+
+Answer with one of the options or any custom path. Missing categories
+are created with the proposed description (editable later via
+`/api/categories`), the file is moved into place and set to `done`:
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/files/<id>/answer -H 'Content-Type: application/json' \
+  -d '{"path": "bills/restaurant"}'
+curl "http://127.0.0.1:8000/api/files?status=needs_review"      # all open questions
+```
+
+A `PATCH` with corrections also files a waiting document (and clears
+its question).
+
+### Browsing folders
+
+`GET /api/files/browse?path=bills/restaurant` lists one folder's
+subfolders and files, derived from the stored paths — so it is exactly
+what is on disk (category → subcategory → city → files, plus `_inbox`).
+Folders carry a `kind` (`category`, `subcategory`, `city`, `inbox`), a
+display `label` (the original city spelling) and a recursive
+`file_count`.
+
+Failures keep the file in
 `_inbox` with status `failed` and the error message; re-upload the same
 bytes or `POST /{id}/reprocess` to retry. Unfinished files (pending or
 processing) are automatically re-queued on startup.
+
+## Saved chats
+
+Chats are stored on the server (`chats`, `chat_messages`), so the app only
+sends the new message and can reopen any earlier chat.
+
+```bash
+curl -X POST $API/api/chats -H "$AUTH" -H 'Content-Type: application/json' -d '{}'   # -> {"id": ...}
+curl -N -X POST $API/api/chats/<id>/reply -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"model": "qwen4", "content": "Wanneer verloopt mijn autoverzekering?"}'          # SSE
+curl "$API/api/chats?q=insurance" -H "$AUTH"           # list (newest first) / search
+curl $API/api/chats/<id> -H "$AUTH"                    # with all messages
+curl -X PATCH $API/api/chats/<id> -H "$AUTH" -H 'Content-Type: application/json' -d '{"title": "Insurance"}'
+curl -X DELETE $API/api/chats/<id> -H "$AUTH"
+```
+
+For every reply the model gets: a system prompt with today's date
+(`TIMEZONE`), the chat's running summary, related turns from *other*
+chats, and the chat's recent messages.
+
+- **Long chats**: once the unsummarised messages exceed
+  `CHAT_CONTEXT_CHARS`, the oldest are folded into a running summary by
+  the LLM; the newest `CHAT_KEEP_RECENT` always stay verbatim.
+- **Recall across chats**: each finished turn (question + answer) is
+  embedded with the e5 model. A new message is compared with turns from
+  other chats; up to `CHAT_RECALL_LIMIT` with similarity ≥
+  `CHAT_RECALL_MIN_SCORE` (default 0.82) are passed to the model, and the
+  stream says which (`event: recall`), so the app can show "Remembered
+  from …". Measured with the real model: a Dutch question about the car
+  insurance matched the English chat about it at 0.85; unrelated
+  questions scored 0.77–0.81.
+- The stream starts with `event: chat` (`chat_id`, title). The answer is
+  saved when the stream ends — also when the app stops it (`stopped`).
+- `POST /api/chats/<id>/uploads` records files sent from the chat with their
+  note; they are shown when the chat is reopened, never sent to the model.
 
 ## Search & RAG chat
 
@@ -130,6 +298,103 @@ curl -N http://127.0.0.1:8000/api/llm/chat \
 
 If the embedding model is unavailable the search endpoints return 503;
 a failing query rewrite falls back to the original user message.
+
+## Assistant: tools, memory, planning, notifications, voice
+
+After `git pull`: `uv sync` and `uv run alembic upgrade head` (migrations
+0008 assistant, 0009 notifications) before starting the API.
+
+### Tools and confirmations
+
+Every chat reply runs through a small agent loop (`app/services/agent.py`):
+the model (`qwen4`, llama-server needs `--jinja`) may call tools, at most
+`AGENT_MAX_ROUNDS` rounds per answer. The stream shows what happens:
+`event: tool` ("Searching your files…"), `event: sources` (files and web
+pages used), `event: confirm` (a proposed change).
+
+| Tool | What it does | Confirm? |
+| --- | --- | --- |
+| `search_files`, `get_file_stats` | hybrid search / totals over your files | no |
+| `list_folders`, `list_folder_files` | your folders and what's in them | no |
+| `move_files`, `delete_files` | move files to another folder (created if new) / delete them permanently | yes |
+| `delete_folder` | delete a folder and its subfolders; its files are moved elsewhere or deleted, as you choose | yes |
+| `remember`, `forget`, `list_memories` | personal facts Silva keeps in mind | remember/forget: yes |
+| `web_search`, `fetch_page` | SearXNG search, readable page text | no |
+| `list_todos`, `add_todo`, `update_todo`, `complete_todo`, `delete_todo` | CalDAV todos | changes: yes |
+| `list_events`, `add_event`, `update_event`, `delete_event` | CalDAV calendar | changes: yes |
+| `get_briefing`, `get_spending` | today's briefing, spending per month/category | no |
+
+There is no catch-all `other` folder: when the classifier (or Silva in chat) isn't sure where a file belongs, it asks you, with concrete folders as options. Migration 0010 removes an existing `other` folder; its files wait under "Needs your input" until you pick a folder.
+
+A change is never made directly: the answer ends with a card (Confirm /
+Edit / Cancel). `POST /api/actions/<id>/confirm` (optionally with edited
+`args`) runs it, then the app calls `POST /api/chats/<id>/continue
+{"action_id"}` so Silva finishes the answer with the result.
+
+```bash
+curl $API/api/memories -H "$AUTH"
+curl -X POST $API/api/memories -H "$AUTH" -H 'Content-Type: application/json' -d '{"content": "My car is a blue Toyota Yaris"}'
+curl "$API/api/actions?status=pending" -H "$AUTH"
+```
+
+### Todos, calendar and deadlines (CalDAV)
+
+Set `CALDAV_URL`, `CALDAV_USERNAME` and a Nextcloud **app password** in
+`.env`. Todos live in the `CALDAV_TODO_LIST` task list ("Silva", created when
+missing). When a processed document has a deadline (an invoice's due date, an
+appointment letter), a suggestion appears on Home ("Add todo: pay … by …").
+
+```bash
+curl $API/api/planner/status -H "$AUTH"
+curl $API/api/todos -H "$AUTH"
+curl "$API/api/events?from=2026-12-01&to=2026-12-31" -H "$AUTH"
+```
+
+### Notifications, reminders, briefing
+
+- The app registers with **UnifiedPush** through the ntfy app on the phone
+  (`POST /api/push/register`); the API sends encrypted Web Push (VAPID keys
+  generated on first start, stored in `key_values`). Channels: Reminders,
+  Briefing, Files — on/off per device in the app's Settings.
+- Optional plain ntfy topic as well (`NTFY_URL`, `NTFY_TOPIC`).
+- Scheduler (in the API, one task, `SCHEDULER_ENABLED`): todos at their due
+  time (date-only ones at `REMINDER_DATE_ONLY_TIME`), events
+  `EVENT_REMINDER_MINUTES` before; every reminder is sent once
+  (`sent_notifications`). Morning briefing at `BRIEFING_TIME`.
+- Todo reminders carry the todo id: the app shows **Done** and **Snooze 1h**
+  buttons (`POST /api/todos/<uid>/complete`, `POST /api/todos/<uid>/snooze?minutes=60`).
+
+```bash
+curl -X POST "$API/api/push/test?channel=Reminders" -H "$AUTH"     # -> {"delivered": 1}
+curl $API/api/briefing -H "$AUTH"
+curl "$API/api/spending?months=6" -H "$AUTH"
+```
+
+### Voice
+
+`POST /api/voice/transcribe` (multipart `file`: m4a/webm/wav/ogg…) →
+`{"text", "language", "duration"}` with **faster-whisper** on the CPU (best
+guess among `VOICE_LANGUAGES`, Dutch and English). `POST /api/voice/speak
+{"text", "language"?}` → `{"url"}`: a signed, 15-minute link to the WAV
+spoken by **Piper** (Dutch or English voice by language). Markdown is
+turned into plain sentences first.
+
+Models download on first use into `VOICE_MODEL_DIR` (default `./data/models`):
+
+| Model | Size | Notes |
+| --- | --- | --- |
+| whisper `small` (default) | ≈ 480 MB | ~1–3 s per short question on 4 cores; `base` (≈ 145 MB) is faster, `medium` (≈ 1.5 GB) better |
+| Piper `nl_NL-pim-medium` (fallback `nl_BE-rdh-medium`) | ≈ 60 MB | Dutch voice |
+| Piper `en_US-lessac-medium` (fallback `en_GB-alba-medium`) | ≈ 60 MB | English voice |
+
+RAM while loaded: ~1 GB for whisper small + ~150 MB per voice, on top of
+the e5 embedder (~2.5 GB).
+
+```bash
+curl $API/api/voice/status -H "$AUTH"
+curl -X POST $API/api/voice/transcribe -H "$AUTH" -F file=@question.m4a
+curl -X POST $API/api/voice/speak -H "$AUTH" -H 'Content-Type: application/json' -d '{"text": "Goedemorgen!"}'
+```
 
 ## Useful URLs
 

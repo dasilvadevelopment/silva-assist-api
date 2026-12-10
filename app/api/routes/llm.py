@@ -100,21 +100,51 @@ async def chat(
     latest user message, and the sources are emitted as a final
     ``event: sources`` frame before ``data: [DONE]``.
     """
-    settings = get_settings()
     messages = [{"role": message.role, "content": message.content} for message in request.messages]
     if request.system_prompt:
         messages.insert(0, {"role": "system", "content": request.system_prompt})
 
     sources: list[dict] | None = None
     if request.use_files:
-        sources = await _prepare_rag(request, messages, session)
+        sources = await prepare_rag(request.model, request.filters, messages, session)
 
+    client, upstream = await open_upstream(request.model, messages)
+    # Non-RAG requests keep the byte-identical passthrough.
+    body = (
+        passthrough(upstream, client)
+        if sources is None
+        else stream_with_sources(upstream, client, sources)
+    )
+    return sse_response(body)
+
+
+SSE_HEADERS = {
+    "Cache-Control": "no-cache",
+    # Tell any reverse proxy in front of the API not to buffer the stream.
+    "X-Accel-Buffering": "no",
+}
+
+
+def sse_response(body: AsyncIterator[bytes]) -> StreamingResponse:
+    return StreamingResponse(body, media_type="text/event-stream", headers=SSE_HEADERS)
+
+
+async def open_upstream(
+    model: str, messages: list[dict], tools: list[dict] | None = None
+) -> tuple[httpx.AsyncClient, httpx.Response]:
+    """Start a streaming completion; HTTP 502 when the LLM server fails.
+
+    ``tools`` (OpenAI function schemas) lets the model call tools; the
+    llama.cpp server needs ``--jinja`` for that.
+    """
+    settings = get_settings()
     client = httpx.AsyncClient(timeout=settings.llm_timeout, headers=client_headers())
+    payload: dict = {"model": model, "messages": messages, "stream": True}
+    if tools:
+        payload["tools"] = tools
     try:
         upstream_request = client.build_request(
-            "POST",
-            upstream_url("/chat/completions"),
-            json={"model": request.model, "messages": messages, "stream": True},
+            "POST", upstream_url("/chat/completions"), json=payload
         )
         upstream = await client.send(upstream_request, stream=True)
     except httpx.HTTPError as exc:
@@ -129,26 +159,17 @@ async def chat(
             status_code=502,
             detail=detail or f"LLM server returned {upstream.status_code}",
         )
+    return client, upstream
 
-    async def stream() -> AsyncIterator[bytes]:
-        try:
-            async for chunk in upstream.aiter_raw():
-                yield chunk
-        finally:
-            await upstream.aclose()
-            await client.aclose()
 
-    # Non-RAG requests keep the byte-identical passthrough above.
-    body = stream() if sources is None else _stream_with_sources(upstream, client, sources)
-    return StreamingResponse(
-        body,
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            # Tell any reverse proxy in front of the API not to buffer the stream.
-            "X-Accel-Buffering": "no",
-        },
-    )
+async def passthrough(upstream: httpx.Response, client: httpx.AsyncClient) -> AsyncIterator[bytes]:
+    """Forward the upstream SSE bytes unchanged."""
+    try:
+        async for chunk in upstream.aiter_raw():
+            yield chunk
+    finally:
+        await upstream.aclose()
+        await client.aclose()
 
 
 def _sources_event(sources: list[dict]) -> bytes:
@@ -157,8 +178,8 @@ def _sources_event(sources: list[dict]) -> bytes:
     return f"event: sources\ndata: {payload}\n\n".encode()
 
 
-async def _prepare_rag(
-    request: LLMChatRequest, messages: list[dict], session: AsyncSession
+async def prepare_rag(
+    model: str, filters: FileFilter | None, messages: list[dict], session: AsyncSession
 ) -> list[dict]:
     """RAG step for `use_files`: rewrite → search → stats → inject context.
 
@@ -167,11 +188,11 @@ async def _prepare_rag(
     for the final SSE event.
     """
     settings = get_settings()
-    query = await rag.rewrite_query(messages, model=request.model)
+    query = await rag.rewrite_query(messages, model=model)
 
     try:
         results = await search.hybrid_search(
-            session, query, request.filters, settings.rag_max_sources
+            session, query, filters, settings.rag_max_sources
         )
     except embeddings.EmbeddingError as exc:
         raise HTTPException(
@@ -180,7 +201,7 @@ async def _prepare_rag(
 
     stats = None
     if rag.wants_stats(query):
-        stats = await search.compute_stats(session, request.filters)
+        stats = await search.compute_stats(session, filters)
 
     context, sources = rag.build_rag_context(results.results, stats)
     logger.info("RAG: query %r → %d sources", query, len(sources))
@@ -195,7 +216,7 @@ async def _prepare_rag(
     return sources
 
 
-async def _stream_with_sources(
+async def stream_with_sources(
     upstream: httpx.Response, client: httpx.AsyncClient, sources: list[dict]
 ) -> AsyncIterator[bytes]:
     """Pass the upstream SSE through, emitting `sources` before `[DONE]`.

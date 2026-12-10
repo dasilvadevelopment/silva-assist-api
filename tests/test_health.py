@@ -13,7 +13,7 @@ def test_root() -> None:
     assert response.status_code == 200
     data = response.json()
     assert data["status"] == "ok"
-    assert data["name"] == "Silva Assist API"
+    assert data["name"] == "Silva API"
 
 
 def test_health_check() -> None:
@@ -22,7 +22,7 @@ def test_health_check() -> None:
     assert response.status_code == 200
     data = response.json()
     assert data["status"] == "healthy"
-    assert data["service"] == "Silva Assist API"
+    assert data["service"] == "Silva API"
 
 
 def test_health_check_allows_cross_origin_requests() -> None:

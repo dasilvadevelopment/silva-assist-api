@@ -1,1 +1,1 @@
-"""API route modules for the Silva Assist API."""
+"""API route modules for the Silva API."""

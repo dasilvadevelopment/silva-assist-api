@@ -1,0 +1,49 @@
+# Production: the API + PostgreSQL/pgvector on the silva LXC (see INSTALL.md).
+#   docker compose -f docker-compose.prod.yml up -d --build
+# Settings come from .env (next to this file). The API listens on
+# 127.0.0.1:8000 only; Tailscale Serve publishes it as
+# https://silva.taile3e54e.ts.net (tailnet only).
+name: silva
+
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: silva
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: silva
+    volumes:
+      # Docker volume on the container's rootfs (NVMe, local-zfs).
+      - pgdata:/var/lib/postgresql/data
+      # Nightly dumps (scripts/backup_db.sh) land here.
+      - /data/backups:/backups
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U silva -d silva"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build: .
+    image: silva-api:latest
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://silva:${POSTGRES_PASSWORD}@db:5432/silva
+      STORAGE_ROOT: /data/files
+      VOICE_MODEL_DIR: /models/voice
+    volumes:
+      # ZFS dataset datapool/silva/files, bind-mounted into the LXC.
+      - /data/files:/data/files
+      # Embedding, whisper and Piper models (downloaded once, kept across updates).
+      - models:/models
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  models:

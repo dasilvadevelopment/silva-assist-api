@@ -16,13 +16,17 @@ CHUNK_WORDS = 350
 CHUNK_OVERLAP_WORDS = 50
 
 
-def build_searchable_text(extraction: ExtractionResult, extracted_text: str) -> str:
+def build_searchable_text(
+    extraction: ExtractionResult, extracted_text: str, caption: str | None = None
+) -> str:
     """Build one searchable text per file for the RAG index.
 
-    Combines the structured fields (summary, merchant, city, date, amount,
-    tags) with the extracted document text.
+    Combines the user's note, the structured fields (summary, merchant,
+    city, date, amount, tags) and the extracted document text.
     """
     parts: list[str] = []
+    if caption and caption.strip():
+        parts.append(f"Note: {caption.strip()}")
     if extraction.summary:
         parts.append(extraction.summary)
     if extraction.merchant:
