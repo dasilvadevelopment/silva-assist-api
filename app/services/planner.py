@@ -122,6 +122,8 @@ class TodoItem:
     notes: str | None
     completed: bool
     completed_at: datetime | None
+    #: The task list it is in ("Silva", "Work", …).
+    list: str = ""
 
     @property
     def overdue(self) -> bool:
@@ -142,6 +144,7 @@ class TodoItem:
             "completed": self.completed,
             "completed_at": iso(self.completed_at),
             "overdue": self.overdue,
+            "list": self.list,
         }
 
 
@@ -279,11 +282,31 @@ class CalDavPlanner:
 
     # todos
 
-    def todo_list(self) -> Any:
-        wanted = self.settings.caldav_todo_list.strip()
-        for calendar in self.calendars():
+    def todo_lists(self) -> list[Any]:
+        """Every calendar that can hold todos: the default list, lists
+        created by Silva and lists shared with this account."""
+        return [c for c in self.calendars() if self.supports(c, "VTODO")]
+
+    def todo_list_names(self) -> list[str]:
+        self.todo_list()  # make sure the default list exists
+        return [self.name(c) for c in self.todo_lists()]
+
+    def todo_list(self, name: str | None = None) -> Any:
+        """The list called ``name`` (default: CALDAV_TODO_LIST, created
+        when missing). An unknown ``name`` is an error that lists the
+        existing ones, so the user can be asked whether to create it."""
+        default = self.settings.caldav_todo_list.strip()
+        wanted = (name or "").strip() or default
+        for calendar in self.todo_lists():
             if self.name(calendar).lower() == wanted.lower():
                 return calendar
+        if wanted.lower() != default.lower():
+            options = ", ".join(self.name(c) for c in self.todo_lists()) or default
+            raise PlannerError(
+                f"There is no todo list {wanted!r} (there are: {options}). "
+                "It can be created with create_todo_list.",
+                404,
+            )
         logger.info("Creating the CalDAV task list %r", wanted)
         calendar = self.client.principal().make_calendar(
             name=wanted, supported_calendar_component_set=["VTODO"]
@@ -291,16 +314,45 @@ class CalDavPlanner:
         self._calendars = None
         return calendar
 
-    def list_todos(self, include_completed: bool = False) -> list[TodoItem]:
-        objects = self.todo_list().search(todo=True, include_completed=include_completed)
-        items = [_todo_item(o.icalendar_component) for o in objects]
+    def create_todo_list(self, name: str) -> str:
+        name = name.strip()
+        if not name:
+            raise PlannerError("A todo list needs a name")
+        existing = {self.name(c).lower() for c in self.calendars()}
+        if name.lower() in existing:
+            raise PlannerError(f"There already is a list or calendar called {name!r}", 409)
+        logger.info("Creating the CalDAV task list %r", name)
+        self.client.principal().make_calendar(
+            name=name, supported_calendar_component_set=["VTODO"]
+        )
+        self._calendars = None
+        return name
+
+    def list_todos(
+        self, include_completed: bool = False, list_name: str | None = None
+    ) -> list[TodoItem]:
+        lists = [self.todo_list(list_name)] if list_name else self._all_todo_lists()
+        items: list[TodoItem] = []
+        for calendar in lists:
+            objects = calendar.search(todo=True, include_completed=include_completed)
+            for obj_ in objects:
+                item = _todo_item(obj_.icalendar_component)
+                item.list = self.name(calendar)
+                items.append(item)
         return [i for i in items if include_completed or not i.completed]
 
-    def _todo(self, uid: str) -> Any:
-        try:
-            return self.todo_list().todo_by_uid(uid)
-        except caldav.lib.error.NotFoundError as exc:
-            raise PlannerError(f"There is no todo {uid!r}", 404) from exc
+    def _all_todo_lists(self) -> list[Any]:
+        self.todo_list()  # the default list always exists
+        return self.todo_lists()
+
+    def _todo(self, uid: str) -> tuple[Any, Any]:
+        """(todo object, its list), searched in every list."""
+        for calendar in self._all_todo_lists():
+            try:
+                return calendar.todo_by_uid(uid), calendar
+            except caldav.lib.error.NotFoundError:
+                continue
+        raise PlannerError(f"There is no todo {uid!r}", 404)
 
     def add_todo(
         self,
@@ -308,7 +360,9 @@ class CalDavPlanner:
         due: date | datetime | None = None,
         priority: int | None = None,
         notes: str | None = None,
+        list_name: str | None = None,
     ) -> TodoItem:
+        target = self.todo_list(list_name)
         todo = ITodo()
         todo.add("uid", f"silva-{uuid.uuid4()}")
         todo.add("dtstamp", datetime.now(timezone.utc))
@@ -318,11 +372,13 @@ class CalDavPlanner:
         _set(todo, "due", due)
         _set(todo, "priority", priority)
         _set(todo, "description", notes)
-        self.todo_list().save_todo(_wrap(todo))
-        return _todo_item(todo)
+        target.save_todo(_wrap(todo))
+        item = _todo_item(todo)
+        item.list = self.name(target)
+        return item
 
     def update_todo(self, uid: str, **fields: Any) -> TodoItem:
-        obj_ = self._todo(uid)
+        obj_, calendar = self._todo(uid)
         component = obj_.icalendar_component
         if "title" in fields and fields["title"]:
             _set(component, "summary", fields["title"])
@@ -334,20 +390,25 @@ class CalDavPlanner:
             _set(component, "description", fields["notes"])
         _set(component, "last-modified", datetime.now(timezone.utc))
         obj_.save()
-        return _todo_item(component)
+        item = _todo_item(component)
+        item.list = self.name(calendar)
+        return item
 
     def complete_todo(self, uid: str) -> TodoItem:
-        obj_ = self._todo(uid)
+        obj_, calendar = self._todo(uid)
         component = obj_.icalendar_component
         _set(component, "status", "COMPLETED")
         _set(component, "completed", datetime.now(timezone.utc))
         _set(component, "percent-complete", 100)
         obj_.save()
-        return _todo_item(component)
+        item = _todo_item(component)
+        item.list = self.name(calendar)
+        return item
 
     def delete_todo(self, uid: str) -> TodoItem:
-        obj_ = self._todo(uid)
+        obj_, calendar = self._todo(uid)
         item = _todo_item(obj_.icalendar_component)
+        item.list = self.name(calendar)
         obj_.delete()
         return item
 
@@ -359,7 +420,15 @@ class CalDavPlanner:
             c
             for c in self.calendars()
             if self.supports(c, "VEVENT") and self.name(c).lower() != todo_name
+            and not self._todo_only(c)
         ]
+
+    def _todo_only(self, calendar: Any) -> bool:
+        try:
+            components = calendar.get_supported_components()
+        except Exception:  # noqa: BLE001
+            return False
+        return "VTODO" in components and "VEVENT" not in components
 
     def default_calendar(self, name: str | None = None) -> Any:
         calendars = self.event_calendars()
@@ -485,9 +554,12 @@ def sort_todos(items: list[TodoItem]) -> list[TodoItem]:
 
 
 async def list_todos(
-    include_completed: bool = False, query: str | None = None, due_before: date | None = None
+    include_completed: bool = False,
+    query: str | None = None,
+    due_before: date | None = None,
+    list_name: str | None = None,
 ) -> list[TodoItem]:
-    items: list[TodoItem] = await call("list_todos", include_completed)
+    items: list[TodoItem] = await call("list_todos", include_completed, list_name or None)
     if query:
         needle = query.lower()
         items = [i for i in items if needle in i.title.lower() or needle in (i.notes or "").lower()]
@@ -528,6 +600,8 @@ def todo_fields(args: dict[str, Any]) -> dict[str, Any]:
         fields["priority"] = _priority(args["priority"])
     if "notes" in args:
         fields["notes"] = str(args["notes"] or "").strip() or None
+    if str(args.get("list") or "").strip():
+        fields["list_name"] = str(args["list"]).strip()
     return fields
 
 
@@ -583,6 +657,8 @@ def _todo_summary(prefix: str, args: dict[str, Any]) -> str:
     due = parse_when(args.get("due"), "due") if args.get("due") else None
     if due is not None:
         parts.append(f"(due {human(due)})")
+    if str(args.get("list") or "").strip():
+        parts.append(f"in {str(args['list']).strip()}")
     return " ".join(parts)
 
 
@@ -603,12 +679,53 @@ def _event_summary(prefix: str, args: dict[str, Any]) -> str:
 
 
 async def _list_todos(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
-    items = await list_todos(
-        include_completed=bool(args.get("include_completed")),
-        query=(args.get("query") or None),
-        due_before=parse_when(args.get("due_before"), "due_before") if args.get("due_before") else None,  # type: ignore[arg-type]
-    )
+    try:
+        items = await list_todos(
+            include_completed=bool(args.get("include_completed")),
+            query=(args.get("query") or None),
+            due_before=parse_when(args.get("due_before"), "due_before") if args.get("due_before") else None,  # type: ignore[arg-type]
+            list_name=(str(args.get("list") or "").strip() or None),
+        )
+    except PlannerError as exc:
+        raise ToolError(str(exc)) from exc
     return {"today": today().isoformat(), "todos": [i.to_dict() for i in items[:50]]}
+
+
+async def _list_todo_lists(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    names = await call("todo_list_names")
+    return {"lists": names, "default": get_settings().caldav_todo_list}
+
+
+async def _prepare_create_list(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    name = str(args.get("name") or "").strip()
+    if not name:
+        raise ToolError("name is required")
+    names = await call("todo_list_names")
+    if name.lower() in {n.lower() for n in names}:
+        raise ToolError(f"The list {name!r} already exists; use it directly.")
+    return {"name": name}
+
+
+async def _create_todo_list(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return {"created": await call("create_todo_list", str(args.get("name") or ""))}
+    except PlannerError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+async def _prepare_add_todo(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    """An unknown list goes back to the model (to ask the user) instead of a card."""
+    wanted = str(args.get("list") or "").strip()
+    if wanted:
+        names = await call("todo_list_names")
+        match = next((n for n in names if n.lower() == wanted.lower()), None)
+        if match is None:
+            raise ToolError(
+                f"There is no todo list {wanted!r} (there are: {', '.join(names)}). Ask the "
+                "user whether to create it (create_todo_list) or use one of these."
+            )
+        args = {**args, "list": match}
+    return args
 
 
 async def _add_todo(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
@@ -617,7 +734,7 @@ async def _add_todo(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
 
 async def _update_todo(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     uid = str(args.get("uid") or "")
-    fields = todo_fields({k: v for k, v in args.items() if k != "uid"})
+    fields = todo_fields({k: v for k, v in args.items() if k not in ("uid", "list")})
     return {"updated": (await call("update_todo", uid, **fields)).to_dict()}
 
 
@@ -659,6 +776,10 @@ async def _delete_event(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any
     return {"deleted": (await call("delete_event", str(args.get("uid") or ""))).to_dict()}
 
 
+LIST_PROP = {
+    "type": "string",
+    "description": "Todo list name (see list_todo_lists); omit for the default list.",
+}
 TODO_PROPS: dict[str, Any] = {
     "title": {"type": "string", "description": "Short task in the user's words."},
     "due": {"type": "string", "description": WHEN_HELP + " Omit when there is no deadline."},
@@ -692,19 +813,46 @@ for tool in (
                 "query": {"type": "string", "description": "Only todos containing this text."},
                 "due_before": {"type": "string", "description": "Only todos due on/before YYYY-MM-DD."},
                 "include_completed": {"type": "boolean"},
+                "list": {
+                    "type": "string",
+                    "description": "Only this todo list; omit for all lists.",
+                },
             }
         ),
         run=_list_todos,
         label="Checking your todos…",
     ),
     Tool(
+        name="list_todo_lists",
+        description="The user's todo lists (their own, Silva's and shared ones) and the default.",
+        parameters=obj({}),
+        run=_list_todo_lists,
+        label="Checking your todo lists…",
+    ),
+    Tool(
+        name="create_todo_list",
+        description=(
+            "Create a new todo list (e.g. 'Work'). Only when the user wants a list that "
+            "doesn't exist yet."
+        ),
+        parameters=obj({"name": {"type": "string"}}, ["name"]),
+        run=_create_todo_list,
+        prepare=_prepare_create_list,
+        confirm=True,
+        summarize=lambda a: f"Create todo list: {a.get('name', '')}",
+        label="Creating the list…",
+    ),
+    Tool(
         name="add_todo",
         description=(
             "Add a todo when the user says they need/have to do something ('I need to "
-            "cancel the insurance before Friday'). Work out the due date from today."
+            "cancel the insurance before Friday'). Work out the due date from today. "
+            "Put it in the list the user names (e.g. 'work' → list 'Work'); omit list "
+            "for the default."
         ),
-        parameters=obj(TODO_PROPS, ["title"]),
+        parameters=obj({**TODO_PROPS, "list": LIST_PROP}, ["title"]),
         run=_add_todo,
+        prepare=_prepare_add_todo,
         confirm=True,
         summarize=lambda a: _todo_summary("Add todo", a),
         label="Adding the todo…",

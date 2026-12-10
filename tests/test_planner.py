@@ -76,11 +76,16 @@ def radicale_url(tmp_path_factory):
 @pytest.fixture
 def caldav_settings(radicale_url, monkeypatch):
     settings = get_settings()
+    # A fresh Radicale user per test (each has its own calendars) keeps
+    # tests independent now that todos are read from every list.
+    user = f"kevin{uuid.uuid4().hex[:6]}"
+    caldav.DAVClient(url=radicale_url, username=user, password="x").principal().make_calendar(
+        name="Personal", supported_calendar_component_set=["VEVENT"]
+    )
     monkeypatch.setattr(settings, "caldav_url", radicale_url)
-    monkeypatch.setattr(settings, "caldav_username", "kevin")
+    monkeypatch.setattr(settings, "caldav_username", user)
     monkeypatch.setattr(settings, "caldav_app_password", "x")
-    # A fresh task list per test keeps tests independent.
-    monkeypatch.setattr(settings, "caldav_todo_list", f"Silva {uuid.uuid4().hex[:6]}")
+    monkeypatch.setattr(settings, "caldav_todo_list", "Silva")
     return settings
 
 
@@ -233,6 +238,52 @@ class TestPlannerApi:
         assert client.delete(f"/api/todos/{first.json()['uid']}").status_code == 204
         assert client.delete(f"/api/todos/{first.json()['uid']}").status_code == 404
         assert client.post("/api/todos", json={"title": "x", "due": "morgen"}).status_code == 422
+
+    def test_todo_lists(self, caldav_settings) -> None:
+        from fastapi.testclient import TestClient
+
+        from app.main import app
+
+        client = TestClient(app)
+        assert client.get("/api/todo-lists").json() == {"lists": ["Silva"], "default": "Silva"}
+        # An unknown list is an error that names the existing ones.
+        missing = client.post("/api/todos", json={"title": "Mailboxen", "list": "Work"})
+        assert missing.status_code == 404 and "Silva" in missing.json()["detail"]
+
+        assert client.post("/api/todo-lists", json={"name": "Work"}).status_code == 201
+        assert client.post("/api/todo-lists", json={"name": "work"}).status_code == 409
+        assert sorted(client.get("/api/todo-lists").json()["lists"]) == ["Silva", "Work"]
+        # Todo lists are not event calendars.
+        assert all(e["calendar"] != "Work" for e in client.get("/api/events").json())
+
+        work = client.post("/api/todos", json={"title": "Mailboxen Tjeerd", "list": "work"})
+        assert work.status_code == 201 and work.json()["list"] == "Work"
+        client.post("/api/todos", json={"title": "Boodschappen"})
+
+        everything = client.get("/api/todos").json()
+        assert {(t["title"], t["list"]) for t in everything} == {
+            ("Mailboxen Tjeerd", "Work"),
+            ("Boodschappen", "Silva"),
+        }
+        only_work = client.get("/api/todos", params={"list": "Work"}).json()
+        assert [t["title"] for t in only_work] == ["Mailboxen Tjeerd"]
+        # Completing works without knowing the list.
+        done = client.post(f"/api/todos/{work.json()['uid']}/complete").json()
+        assert done["completed"] is True and done["list"] == "Work"
+
+    async def test_tools_ask_before_using_an_unknown_list(self, caldav_settings) -> None:
+        ctx = None
+        with pytest.raises(planner.ToolError, match="Ask the user whether to create it"):
+            await planner._prepare_add_todo(ctx, {"title": "x", "list": "Work"})  # type: ignore[arg-type]
+        args = await planner._prepare_create_list(ctx, {"name": "Work"})  # type: ignore[arg-type]
+        from app.services import tools as tool_registry
+
+        tool_registry.load_all()
+        assert tool_registry.get("create_todo_list").describe(args) == "Create todo list: Work"
+        await planner._create_todo_list(ctx, args)  # type: ignore[arg-type]
+        prepared = await planner._prepare_add_todo(ctx, {"title": "x", "list": "work"})  # type: ignore[arg-type]
+        assert prepared["list"] == "Work"
+        assert planner._todo_summary("Add todo", prepared) == "Add todo: x in Work"
 
     def test_events_roundtrip(self, caldav_settings) -> None:
         from fastapi.testclient import TestClient

@@ -27,6 +27,7 @@ class PlannerStatus(BaseModel):
 
 class TodoIn(BaseModel):
     title: str = Field(min_length=1, max_length=300)
+    list: str | None = Field(None, max_length=200, description="Todo list; default list if omitted")
     due: str | None = Field(None, description="YYYY-MM-DD or YYYY-MM-DDTHH:MM")
     priority: int | None = Field(None, ge=1, le=9)
     notes: str | None = Field(None, max_length=4000)
@@ -72,9 +73,33 @@ async def status() -> PlannerStatus:
 
 
 @router.get("/api/todos")
-async def list_todos(include_completed: bool = False) -> list[dict[str, Any]]:
+async def list_todos(
+    include_completed: bool = False, list: str | None = None
+) -> list[dict[str, Any]]:
     try:
-        return [t.to_dict() for t in await planner.list_todos(include_completed=include_completed)]
+        items = await planner.list_todos(include_completed=include_completed, list_name=list)
+        return [t.to_dict() for t in items]
+    except planner.PlannerError as exc:
+        raise _fail(exc) from exc
+
+
+class TodoListIn(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+
+
+@router.get("/api/todo-lists")
+async def todo_lists() -> dict[str, Any]:
+    try:
+        names = await planner.call("todo_list_names")
+    except planner.PlannerError as exc:
+        raise _fail(exc) from exc
+    return {"lists": names, "default": get_settings().caldav_todo_list}
+
+
+@router.post("/api/todo-lists", status_code=201)
+async def create_todo_list(body: TodoListIn) -> dict[str, Any]:
+    try:
+        return {"created": await planner.call("create_todo_list", body.name)}
     except planner.PlannerError as exc:
         raise _fail(exc) from exc
 

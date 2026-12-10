@@ -56,7 +56,9 @@ delete_folder: the user's folders; moving files to another folder, \
 deleting files or a whole folder. There is no catch-all "other" folder: \
 when it's unclear where something belongs, ask the user.
 - web_search / fetch_page: current or public information. Cite the URLs.
-- Todos and calendar (list/add/update/complete/delete) when available.
+- Todos and calendar (list/add/update/complete/delete) when available. \
+Todos can be in several lists (list_todo_lists); when the user names a \
+list that doesn't exist, ask before creating it (create_todo_list).
 - remember / forget / list_memories: lasting facts about the user.
 Tools that change something (adding, changing or deleting todos, events, \
 memories or files) are not run right away: the user sees a confirmation card. \

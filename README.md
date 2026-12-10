@@ -320,7 +320,8 @@ pages used), `event: confirm` (a proposed change).
 | `delete_folder` | delete a folder and its subfolders; its files are moved elsewhere or deleted, as you choose | yes |
 | `remember`, `forget`, `list_memories` | personal facts Silva keeps in mind | remember/forget: yes |
 | `web_search`, `fetch_page` | SearXNG search, readable page text | no |
-| `list_todos`, `add_todo`, `update_todo`, `complete_todo`, `delete_todo` | CalDAV todos | changes: yes |
+| `list_todos`, `add_todo`, `update_todo`, `complete_todo`, `delete_todo` | CalDAV todos, in any of your lists (default `CALDAV_TODO_LIST`) | changes: yes |
+| `list_todo_lists`, `create_todo_list` | your todo lists (own and shared); a new list only after you confirm | create: yes |
 | `list_events`, `add_event`, `update_event`, `delete_event` | CalDAV calendar | changes: yes |
 | `get_briefing`, `get_spending` | today's briefing, spending per month/category | no |
 
