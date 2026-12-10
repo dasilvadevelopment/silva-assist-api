@@ -19,8 +19,10 @@ from app.api.routes import (
     health,
     llm,
     notify,
+    nutrition,
     planner,
     search,
+    training,
     voice,
 )
 from app.core import llm as llm_core
@@ -29,6 +31,7 @@ from app.core.database import async_session_factory, dispose_engine
 from app.services import categories as category_service
 from app.services import auth as auth_service
 from app.services import embeddings, ingest, scheduler
+from app.services import training as training_service
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +58,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         async with async_session_factory() as session:
             await category_service.ensure_seeded(session)
+            await training_service.ensure_seeded(session)
     except Exception:
         logger.exception(
             "Could not seed categories (is the database reachable?) — "
@@ -147,6 +151,8 @@ app.include_router(assistant.router, dependencies=protected)
 app.include_router(planner.router, dependencies=protected)
 app.include_router(notify.router, dependencies=protected)
 app.include_router(voice.router, dependencies=protected)
+app.include_router(nutrition.router, dependencies=protected)
+app.include_router(training.router, dependencies=protected)
 
 
 @app.get("/")
