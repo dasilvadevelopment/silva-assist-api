@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+import time
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -88,6 +90,8 @@ class StreamParser:
         self._calls: dict[int, ToolCall] = {}
         self.text_parts: list[str] = []
         self.done = False
+        #: The model's thinking (``reasoning_content``), for the status line.
+        self.reasoning = ""
 
     def feed(self, chunk: bytes) -> list[str]:
         """Feed raw bytes; returns the text deltas completed by them."""
@@ -118,6 +122,9 @@ class StreamParser:
         except (ValueError, KeyError, IndexError, TypeError, AttributeError):
             return []
         out: list[str] = []
+        thought = delta.get("reasoning_content") or delta.get("reasoning")
+        if isinstance(thought, str) and thought:
+            self.reasoning += thought
         content = delta.get("content")
         if isinstance(content, str) and content:
             self.text_parts.append(content)
@@ -145,6 +152,47 @@ class StreamParser:
             if not call.id:
                 call.id = f"call_{uuid.uuid4().hex[:12]}"
         return RoundOutput(text="".join(self.text_parts), tool_calls=calls)
+
+
+#: Seconds between status-line updates while the model thinks.
+STATUS_INTERVAL = 0.8
+
+
+class StatusLine:
+    """Turns the model's streamed thinking into one short, readable line:
+    the last finished sentence, at most every ``interval`` seconds."""
+
+    def __init__(self, interval: float | None = None, width: int = 110) -> None:
+        self.interval = STATUS_INTERVAL if interval is None else interval
+        self.width = width
+        self._last = ""
+        self._at = 0.0
+
+    def update(self, reasoning: str) -> str | None:
+        now = time.monotonic()
+        if not reasoning or now - self._at < self.interval:
+            return None
+        line = latest_sentence(reasoning, self.width)
+        if not line or line == self._last:
+            return None
+        self._last, self._at = line, now
+        return line
+
+
+def latest_sentence(text: str, width: int = 110) -> str:
+    """The last complete sentence (or line) of ``text``, plain and short."""
+    text = re.sub(r"[*`#>]+", "", text)
+    # Only finished sentences: drop the one still being written.
+    finished = re.split(r"(?<=[.!?:])\s+|\n+", text.strip())
+    if len(finished) > 1 and not re.search(r"[.!?:]\s*$", text.strip()):
+        finished = finished[:-1]
+    for candidate in reversed(finished):
+        candidate = " ".join(candidate.split())
+        if len(candidate) >= 12:
+            if len(candidate) > width:
+                candidate = candidate[: width - 1].rsplit(" ", 1)[0] + "…"
+            return candidate
+    return ""
 
 
 def parse_arguments(raw: str) -> dict[str, Any]:
@@ -228,10 +276,14 @@ class Agent:
                         break
 
                 parser = StreamParser()
+                status = StatusLine()
+                yield event("status", {"text": "Thinking…" if round_index == 0 else "Reading the results…"})
                 try:
                     async for chunk in upstream.aiter_raw():
                         for delta in parser.feed(chunk):
                             yield content_frame(delta)
+                        if not parser.text_parts and (line := status.update(parser.reasoning)):
+                            yield event("status", {"text": line})
                     for delta in parser.close():
                         yield content_frame(delta)
                 finally:

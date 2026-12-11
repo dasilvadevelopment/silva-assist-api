@@ -240,6 +240,26 @@ class TestToolCalling:
             "Ik weet nog niets over je.",
         ]
 
+    async def test_status_line_from_thinking(self, api_client, model, monkeypatch) -> None:
+        from app.services import agent
+
+        monkeypatch.setattr(agent, "STATUS_INTERVAL", 0)
+        thinking = [
+            ("data: " + json.dumps({"choices": [{"delta": {"reasoning_content": part}}]}) + "\n\n").encode()
+            for part in ["The user asks about **memories**. ", "I should call list_memories first. Then"]
+        ]
+        model["rounds"] = [
+            [*thinking, *tool_round(("list_memories", {}))],
+            text_round("Niets."),
+        ]
+        chat_id = await _new_chat(api_client)
+        body = await _reply(api_client, chat_id, "Wat weet je?")
+        statuses = [payload["text"] for name, payload in events(body) if name == "status"]
+        assert statuses[0] == "Thinking…"
+        assert "I should call list_memories first." in statuses
+        assert statuses[-1] == "Reading the results…"
+        assert answer_text(body) == "Niets."  # thinking never ends up in the answer
+
     async def test_change_waits_for_confirmation_then_continues(
         self, api_client, model, session_factory
     ) -> None:
