@@ -332,6 +332,8 @@ pages used), `event: confirm` (a proposed change).
 | `exercise_stats`, `personal_records` | e1RM (Epley on reps + RIR) and rep PRs for every exercise | no |
 | `list_exercises`, `create_exercise`, `update_exercise` | the global exercise list with aliases (`rdl` → Romanian deadlift) | no |
 | `save_program`, `list_programs`, `activate_program`, `delete_program` | training programs (days, sets, rep/RIR ranges, increments) | delete only |
+| `search_mail`, `recent_mail`, `read_mail`, `mail_overview`, `mail_senders`, `set_mail_sender` | downloaded mail (Gmail, Proton): search, read, categories per sender, which senders notify | no |
+| `body_days` | watch data from Health Connect (Garmin): sleep, steps, heart rate, calories | no |
 
 There is no catch-all `other` folder: when the classifier (or Silva in chat) isn't sure where a file belongs, it asks you, with concrete folders as options. Migration 0010 removes an existing `other` folder; its files wait under "Needs your input" until you pick a folder.
 
@@ -341,6 +343,19 @@ changing things (todos, events, lists, memories, moving files, food
 and training logs) happens right away (`CONFIRM_ONLY_DELETES=false` brings back a card for every
 change). Questions about uploads are unaffected: when a file is unclear
 you still get asked.
+
+### Mail
+
+Configured with `MAIL_ACCOUNTS` (INSTALL.md §13). Every mailbox is
+downloaded once over IMAP — newest mail first, then the backlog in
+batches, resumable — as `.eml` under `MAIL_DIR` plus parsed rows in
+`mail_messages`. Senders get a category from the model (personal, work,
+bills, banking, government, insurance, orders, deliveries, travel,
+accounts, newsletters, promotions, social, notifications); new mail from
+important senders is pushed (channel "Mail"), PDF/scan attachments from
+document-ish senders go through the upload pipeline, and every message
+is embedded for search. Read-only: mailboxes are opened read-only and
+fetched with `BODY.PEEK`, so nothing changes on the server.
 
 ### Health: food and training
 

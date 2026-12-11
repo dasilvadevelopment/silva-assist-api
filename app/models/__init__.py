@@ -12,6 +12,7 @@ from app.models.auth import ApiToken
 from app.models.chats import Chat, ChatMessage
 from app.models.files import Base, File, FileChunk, FileStatus
 from app.models.health import (
+    BodyDaily,
     BodyWeight,
     Exercise,
     Food,
@@ -24,11 +25,13 @@ from app.models.health import (
     WorkoutSession,
     WorkoutSet,
 )
+from app.models.mail import MailAccount, MailMessage, MailSender
 
 __all__ = [
     "ActionStatus",
     "ApiToken",
     "Base",
+    "BodyDaily",
     "BodyWeight",
     "Chat",
     "ChatMessage",
@@ -39,6 +42,9 @@ __all__ = [
     "Food",
     "FoodEntry",
     "KeyValue",
+    "MailAccount",
+    "MailMessage",
+    "MailSender",
     "Memory",
     "PendingAction",
     "Program",

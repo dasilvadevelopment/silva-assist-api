@@ -152,8 +152,39 @@ class BodyWeight(Base):
     weight_kg: Mapped[float] = mapped_column(Float)
     body_fat_pct: Mapped[float | None] = mapped_column(Float)
     note: Mapped[str | None] = mapped_column(Text)
+    #: manual | health_connect — a synced weigh-in never replaces a manual one.
+    source: Mapped[str] = mapped_column(String(20), default="manual", server_default="manual")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class BodyDaily(Base):
+    """One day of watch data (Garmin → Health Connect → the app → here)."""
+
+    __tablename__ = "body_daily"
+
+    day: Mapped[date] = mapped_column(Date, primary_key=True)
+    steps: Mapped[int | None] = mapped_column(Integer)
+    distance_m: Mapped[float | None] = mapped_column(Float)
+    active_kcal: Mapped[float | None] = mapped_column(Float)
+    total_kcal: Mapped[float | None] = mapped_column(Float)
+    resting_hr: Mapped[int | None] = mapped_column(SmallInteger)
+    avg_hr: Mapped[int | None] = mapped_column(SmallInteger)
+    max_hr: Mapped[int | None] = mapped_column(SmallInteger)
+    #: The night that ended on this day.
+    sleep_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    sleep_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    sleep_minutes: Mapped[int | None] = mapped_column(Integer)
+    sleep_deep: Mapped[int | None] = mapped_column(Integer)
+    sleep_light: Mapped[int | None] = mapped_column(Integer)
+    sleep_rem: Mapped[int | None] = mapped_column(Integer)
+    sleep_awake: Mapped[int | None] = mapped_column(Integer)
+    #: Workouts recorded on the watch: [{"type", "start", "minutes", "kcal"}].
+    exercises: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
+    source: Mapped[str] = mapped_column(String(20), default="health_connect")
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
 
 
@@ -302,6 +333,7 @@ class WorkoutSet(Base):
 
 __all__ = [
     "NUTRIENTS",
+    "BodyDaily",
     "BodyWeight",
     "Exercise",
     "Food",

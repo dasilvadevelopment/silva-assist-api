@@ -1061,3 +1061,138 @@ restic restore latest --target /tmp/silva-restore --include /datapool/silva/file
 
 A database dump restores the same way (`--include /datapool/silva/backups`),
 then load it with `pg_restore … --clean --if-exists` as in 5a.
+
+## 13. Mail: two Gmail mailboxes and Proton (hooyah + CT 119)
+
+Silva downloads every mailbox once (newest mail first, then the backlog,
+a few hundred messages per round, resuming after restarts), keeps the
+raw mail under `/data/files/_mail`, sorts senders into categories, files
+PDF/scan attachments like uploads and pushes a notification for new
+important mail. It **only reads**: nothing is deleted, moved or marked
+read on Gmail/Proton.
+
+### 13a. Gmail (per account, in the browser)
+
+1. Google account → Security → 2-Step Verification must be on.
+2. Google account → Security → App passwords (or
+   <https://myaccount.google.com/apppasswords>) → name it "Silva" →
+   copy the 16-character password (spaces don't matter).
+
+Gmail allows about 2.5 GB of IMAP download per day; a large mailbox
+simply continues the next day.
+
+### 13b. Proton Mail Bridge in its own container (hooyah)
+
+Proton mail is only reachable through Proton Mail Bridge (needs a paid
+plan). It runs in CT 120 `mailbridge` and is only reachable from CT 119
+over Tailscale.
+
+```bash
+pct create 120 local:vztmpl/debian-13-standard_13.1-2_amd64.tar.zst \
+  --hostname mailbridge \
+  --cores 2 --memory 2048 --swap 512 \
+  --rootfs local-lvm:16 \
+  --net0 name=eth0,bridge=vmbr0,ip=dhcp \
+  --unprivileged 1 --features nesting=1,keyctl=1 \
+  --ostype debian --onboot 1
+pct set 120 -dev0 /dev/net/tun
+pct start 120
+pct enter 120
+```
+
+Inside CT 120 (Bridge needs a keyring: `pass` with a GPG key without a
+passphrase, for a dedicated user):
+
+```bash
+apt update && apt install -y curl gnupg pass socat
+# Current .deb link: https://proton.me/mail/bridge (Linux → .deb)
+curl -fLo /tmp/bridge.deb "<link to protonmail-bridge_…_amd64.deb>"
+apt install -y /tmp/bridge.deb
+useradd -m -s /bin/bash bridge
+su - bridge -c 'gpg --batch --passphrase "" --quick-gen-key "Bridge <bridge@localhost>" default default never'
+su - bridge -c 'pass init "Bridge <bridge@localhost>"'
+su - bridge -c 'protonmail-bridge --cli'
+```
+
+In the Bridge CLI: `login` (your Proton address, password, 2FA code),
+wait for "Account … was added successfully", then `info` — note the
+**IMAP username and password** (Bridge's own password, not your Proton
+password), then `exit`.
+
+Bridge as a service, plus socat to make its IMAP port (only on
+127.0.0.1) reachable on the CT's Tailscale address:
+
+```bash
+cat > /etc/systemd/system/protonmail-bridge.service <<'UNIT'
+[Unit]
+Description=Proton Mail Bridge
+After=network-online.target
+
+[Service]
+User=bridge
+ExecStart=/usr/bin/protonmail-bridge --noninteractive
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+curl -fsSL https://tailscale.com/install.sh | sh
+tailscale up --advertise-tags=tag:mailbridge --hostname=mailbridge
+TSIP=$(tailscale ip -4)
+cat > /etc/systemd/system/bridge-imap.service <<UNIT
+[Unit]
+Description=Bridge IMAP on the tailnet
+After=protonmail-bridge.service tailscaled.service
+Requires=protonmail-bridge.service
+
+[Service]
+ExecStart=/usr/bin/socat TCP-LISTEN:1143,bind=$TSIP,fork,reuseaddr TCP:127.0.0.1:1143
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable --now protonmail-bridge bridge-imap
+```
+
+Check (Bridge needs a minute to start):
+
+```bash
+systemctl is-active protonmail-bridge bridge-imap
+ss -ltnp | grep 1143
+tailscale ip -4
+```
+
+Tailscale policy: add `"tag:mailbridge": ["autogroup:admin"]` to
+`tagOwners` and this grant:
+
+```json
+{ "src": ["tag:silva"], "dst": ["tag:mailbridge"], "ip": ["tcp:1143"] }
+```
+
+### 13c. Tell Silva (CT 119)
+
+Add one line to `/opt/silva/api/.env` (one line, single quotes around
+the JSON; `address` is what Silva shows):
+
+```bash
+MAIL_ACCOUNTS='[{"name": "gmail", "address": "you@gmail.com", "host": "imap.gmail.com", "username": "you@gmail.com", "password": "abcdabcdabcdabcd"}, {"name": "gmail2", "address": "other@gmail.com", "host": "imap.gmail.com", "username": "other@gmail.com", "password": "efghefghefghefgh"}, {"name": "proton", "address": "you@proton.me", "host": "mailbridge.taile3e54e.ts.net", "port": 1143, "security": "starttls", "verify_tls": false, "username": "you@proton.me", "password": "<Bridge IMAP password>"}]'
+```
+
+Then restart the API:
+
+```bash
+cd /opt/silva/api && docker compose -f docker-compose.prod.yml up -d api
+```
+
+Check the download is running (`stored` grows, `error` stays empty):
+
+```bash
+docker compose -f docker-compose.prod.yml logs --since 5m api | grep -i mail
+```
+
+In the app: Chat → ☰ → Mail → Mailboxes. Downloading years of mail takes
+a while (hours to a day); sorting senders and indexing follow behind it.

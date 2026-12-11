@@ -10,7 +10,6 @@ from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.deps import require_token
-from app.api.routes import auth as auth_routes
 from app.api.routes import (
     assistant,
     categories,
@@ -18,6 +17,7 @@ from app.api.routes import (
     files,
     health,
     llm,
+    mail,
     notify,
     nutrition,
     planner,
@@ -25,12 +25,14 @@ from app.api.routes import (
     training,
     voice,
 )
+from app.api.routes import auth as auth_routes
 from app.core import llm as llm_core
 from app.core.config import get_settings
 from app.core.database import async_session_factory, dispose_engine
-from app.services import categories as category_service
 from app.services import auth as auth_service
+from app.services import categories as category_service
 from app.services import embeddings, ingest, scheduler
+from app.services import mail as mail_service
 from app.services import training as training_service
 
 logger = logging.getLogger(__name__)
@@ -107,8 +109,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     if settings.scheduler_enabled:
         background.start()
 
+    # Mail download/sync (only when MAIL_ACCOUNTS has mailboxes).
+    mail_sync = mail_service.get_syncer(async_session_factory)
+    if settings.scheduler_enabled:
+        mail_sync.start()
+
     yield
 
+    await mail_sync.stop()
     await background.stop()
     await ingest.queue.stop()
     await dispose_engine()
@@ -153,6 +161,7 @@ app.include_router(notify.router, dependencies=protected)
 app.include_router(voice.router, dependencies=protected)
 app.include_router(nutrition.router, dependencies=protected)
 app.include_router(training.router, dependencies=protected)
+app.include_router(mail.router, dependencies=protected)
 
 
 @app.get("/")

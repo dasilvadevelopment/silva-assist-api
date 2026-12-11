@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.services import nutrition
+from app.services import body, nutrition
 
 router = APIRouter(tags=["nutrition"])
 
@@ -348,3 +348,27 @@ async def add_weight(
         return nutrition.weight_dict(row)
     except nutrition.NutritionError as exc:
         raise _fail(exc) from exc
+
+
+class BodySyncIn(BaseModel):
+    """What the app read from Health Connect."""
+
+    days: list[dict[str, Any]] = []
+    weights: list[dict[str, Any]] = []
+
+
+@router.post("/api/body/sync")
+async def body_sync(body_in: BodySyncIn, session: AsyncSession = Depends(get_db)) -> dict[str, int]:
+    try:
+        return {
+            "days": await body.save_days(session, body_in.days),
+            "weights": await body.save_weights(session, body_in.weights),
+        }
+    except body.BodyError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.get("/api/body/daily")
+async def body_daily(days: int = 14, session: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    rows = await body.recent_days(session, max(1, min(days, 365)))
+    return {"days": rows, "averages": body.averages(rows)}

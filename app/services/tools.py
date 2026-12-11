@@ -114,6 +114,8 @@ TOOL_MODULES = (
     "app.services.insights",
     "app.services.nutrition",
     "app.services.training",
+    "app.services.mail",
+    "app.services.body",
 )
 _loaded = False
 

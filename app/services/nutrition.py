@@ -738,6 +738,7 @@ async def log_weight(
         row = BodyWeight(day=when, weight_kg=weight)
         session.add(row)
     row.weight_kg = weight
+    row.source = "manual"
     if fat is not None:
         row.body_fat_pct = fat
     if note is not None:

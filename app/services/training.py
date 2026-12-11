@@ -35,6 +35,7 @@ from sqlalchemy.orm import selectinload
 
 from app.models.assistant import KeyValue
 from app.models.health import (
+    BodyDaily,
     Exercise,
     Program,
     ProgramDay,
@@ -1473,11 +1474,19 @@ async def energy_overview(
             .order_by(WorkoutSession.day)
         )
     ).scalars()
+    workouts = list(workouts)
+    sleep = {
+        row.day: row.sleep_minutes
+        for row in (
+            await session.execute(select(BodyDaily).where(BodyDaily.day >= since))
+        ).scalars()
+    }
     return [
         {
             "day": w.day.isoformat(),
             "name": w.name,
             "energy": w.energy,
+            "sleep_minutes": sleep.get(w.day),
             "working_sets": sum(1 for s in w.sets if not s.is_warmup),
         }
         for w in workouts
@@ -2064,5 +2073,24 @@ register(
         destructive=True,
         summarize=lambda a: f"Delete program: {a.get('name')}",
         label="Deleting the program…",
+    )
+)
+
+
+async def _workout_energy(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    async with ctx.session_factory() as session:
+        return {"workouts": await energy_overview(session, int(args.get("days") or 60))}
+
+
+register(
+    Tool(
+        name="workout_energy",
+        description=(
+            "Per workout: the energy rating (1–5), that night's sleep from the watch "
+            "and the number of working sets — to spot how sleep affects training."
+        ),
+        parameters=obj({"days": {"type": "integer", "description": "How far back (default 60)"}}),
+        run=_workout_energy,
+        label="Comparing energy and sleep…",
     )
 )
