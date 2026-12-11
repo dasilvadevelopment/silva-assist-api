@@ -316,20 +316,69 @@ pages used), `event: confirm` (a proposed change).
 | --- | --- | --- |
 | `search_files`, `get_file_stats` | hybrid search / totals over your files | no |
 | `list_folders`, `list_folder_files` | your folders and what's in them | no |
-| `move_files`, `delete_files` | move files to another folder (created if new) / delete them permanently | yes |
+| `move_files`, `delete_files` | move files to another folder (created if new) / delete them permanently | delete only |
 | `delete_folder` | delete a folder and its subfolders; its files are moved elsewhere or deleted, as you choose | yes |
-| `remember`, `forget`, `list_memories` | personal facts Silva keeps in mind | remember/forget: yes |
+| `remember`, `forget`, `list_memories` | personal facts Silva keeps in mind | forget only |
 | `web_search`, `fetch_page` | SearXNG search, readable page text | no |
-| `list_todos`, `add_todo`, `update_todo`, `complete_todo`, `delete_todo` | CalDAV todos | changes: yes |
-| `list_events`, `add_event`, `update_event`, `delete_event` | CalDAV calendar | changes: yes |
+| `list_todos`, `add_todo`, `update_todo`, `complete_todo`, `delete_todo` | CalDAV todos, in any of your lists (default `CALDAV_TODO_LIST`) | delete only |
+| `list_todo_lists`, `create_todo_list` | your todo lists (own and shared); Silva asks before making a list you named that doesn't exist | no |
+| `list_events`, `add_event`, `update_event`, `delete_event` | CalDAV calendar | delete only |
 | `get_briefing`, `get_spending` | today's briefing, spending per month/category | no |
+| `find_food`, `save_food`, `log_food`, `update_food_entry`, `delete_food_entry`, `food_day` | food lookup (own foods → Open Food Facts, store-specific → store site via `web_search`), food log with full label | delete only |
+| `save_meal`, `list_saved_meals`, `log_saved_meal`, `delete_saved_meal` | saved meals ("my usual oats") | delete only |
+| `log_water`, `log_weight`, `weight_history`, `set_nutrition_targets` | water, weigh-ins (7-day trend), daily targets | no |
+| `log_sets`, `update_set`, `delete_set` | gym sets in gym notation (`rdl 40x6 rir 2`, `squat 60x5 wu, 100x5x3 @2`) | delete only |
+| `start_workout`, `update_workout`, `delete_workout`, `workout_today`, `workout_history` | workouts with energy (1–5), plan and suggested weights | delete only |
+| `exercise_stats`, `personal_records` | e1RM (Epley on reps + RIR) and rep PRs for every exercise | no |
+| `list_exercises`, `create_exercise`, `update_exercise` | the global exercise list with aliases (`rdl` → Romanian deadlift) | no |
+| `save_program`, `list_programs`, `activate_program`, `delete_program` | training programs (days, sets, rep/RIR ranges, increments) | delete only |
+| `search_mail`, `recent_mail`, `read_mail`, `mail_overview`, `mail_senders`, `set_mail_sender` | downloaded mail (Gmail, Proton): search, read, categories per sender, which senders notify | no |
+| `body_days` | watch data from Health Connect (Garmin): sleep, steps, heart rate, calories | no |
 
 There is no catch-all `other` folder: when the classifier (or Silva in chat) isn't sure where a file belongs, it asks you, with concrete folders as options. Migration 0010 removes an existing `other` folder; its files wait under "Needs your input" until you pick a folder.
 
-A change is never made directly: the answer ends with a card (Confirm /
-Edit / Cancel). `POST /api/actions/<id>/confirm` (optionally with edited
-`args`) runs it, then the app calls `POST /api/chats/<id>/continue
-{"action_id"}` so Silva finishes the answer with the result.
+Only **deleting** waits for you: the answer ends with a card (Confirm /
+Edit / Cancel) and nothing is deleted until you confirm. Adding and
+changing things (todos, events, lists, memories, moving files, food
+and training logs) happens right away (`CONFIRM_ONLY_DELETES=false` brings back a card for every
+change). Questions about uploads are unaffected: when a file is unclear
+you still get asked.
+
+### Mail
+
+Configured with `MAIL_ACCOUNTS` (INSTALL.md §13). Every mailbox is
+downloaded once over IMAP — newest mail first, then the backlog in
+batches, resumable — as `.eml` under `MAIL_DIR` plus parsed rows in
+`mail_messages`. Senders get a category from the model (personal, work,
+bills, banking, government, insurance, orders, deliveries, travel,
+accounts, newsletters, promotions, social, notifications); new mail from
+important senders is pushed (channel "Mail"), PDF/scan attachments from
+document-ish senders go through the upload pipeline, and every message
+is embedded for search. Read-only: mailboxes are opened read-only and
+fetched with `BODY.PEEK`, so nothing changes on the server.
+
+### Health: food and training
+
+Food: values per 100 g/ml in Silva's own `foods` (store specific). A
+barcode is looked up in Open Food Facts on the first scan and saved; an
+unknown one asks for a photo of the label (read by the vision model,
+`POST /api/nutrition/label`). Log entries keep a snapshot, so changing a
+food never changes old days. Targets are the same every day.
+
+Training: unknown exercise names are never guessed (Silva asks to add
+them). A set is a warmup when marked `wu`, a working set when it has a
+RIR; otherwise a set before the first working set that is < 90 % of
+today's working weight (planned, or last time's) is a warmup. A working
+set without RIR is logged and Silva asks for it. Suggestions are double
+progression: all planned sets at the top of the rep range at (or easier
+than) the planned RIR → + increment, else same weight, more reps.
+
+```bash
+curl "$API/api/nutrition/day" -H "$AUTH"
+curl "$API/api/nutrition/barcode/8718452318012" -H "$AUTH"
+curl "$API/api/training/today" -H "$AUTH"
+curl -X POST "$API/api/training/sessions/1/quick" -H "$AUTH" -H 'Content-Type: application/json' -d '{"text": "rdl 40x6 rir 2"}'
+```
 
 ```bash
 curl $API/api/memories -H "$AUTH"

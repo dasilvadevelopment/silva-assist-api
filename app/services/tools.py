@@ -59,8 +59,12 @@ class Tool:
     #: JSON schema of the arguments (an ``object``).
     parameters: dict[str, Any]
     run: ToolRun
-    #: Creates/changes/deletes something: needs the user's OK first.
+    #: Creates/changes/deletes something. Only *destructive* tools ask
+    #: for the user's OK by default (CONFIRM_ONLY_DELETES); set it to false
+    #: to confirm every change again.
     confirm: bool = False
+    #: Deletes something: always shown as a confirmation card first.
+    destructive: bool = False
     #: Card text for a confirmation, e.g. "Add todo: pay rent (due Fri 12 Dec)".
     summarize: Callable[[dict[str, Any]], str] | None = None
     #: Status line while it runs, e.g. "Searching your files…".
@@ -72,6 +76,13 @@ class Tool:
     #: raising ToolError sends the problem back to the model instead of
     #: showing a card. Keys starting with "_" are display-only.
     prepare: Callable[[ToolContext, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None
+
+    def needs_confirmation(self) -> bool:
+        from app.core.config import get_settings
+
+        if self.destructive:
+            return True
+        return self.confirm and not get_settings().confirm_only_deletes
 
     def schema(self) -> dict[str, Any]:
         return {
@@ -101,6 +112,10 @@ TOOL_MODULES = (
     "app.services.web",
     "app.services.planner",
     "app.services.insights",
+    "app.services.nutrition",
+    "app.services.training",
+    "app.services.mail",
+    "app.services.body",
 )
 _loaded = False
 

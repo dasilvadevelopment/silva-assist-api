@@ -138,6 +138,7 @@ register(
         parameters=obj({"memory_id": {"type": "integer"}}, ["memory_id"]),
         run=_forget,
         confirm=True,
+        destructive=True,
         summarize=lambda a: f"Forget memory #{a.get('memory_id')}",
         label="Forgetting…",
     )

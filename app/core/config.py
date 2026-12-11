@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -92,6 +93,9 @@ class Settings(BaseSettings):
     # Tool-calling chat: at most this many model rounds per answer (each
     # round may call tools; the last one must answer).
     agent_max_rounds: int = 6
+    # Only deleting asks for confirmation in the chat; adding and changing
+    # (todos, events, memories, moving files) happen right away.
+    confirm_only_deletes: bool = True
     # Characters of a tool result sent back to the model.
     agent_tool_result_chars: int = 8000
 
@@ -160,6 +164,30 @@ class Settings(BaseSettings):
     piper_voice_en: str = "en_US-lessac-medium,en_GB-alba-medium"
     voice_max_upload_mb: int = 25
     voice_max_speak_chars: int = 3000
+
+    # Mail (IMAP): a JSON list of mailboxes, e.g.
+    # MAIL_ACCOUNTS='[{"name": "gmail", "address": "me@gmail.com",
+    #   "host": "imap.gmail.com", "username": "me@gmail.com",
+    #   "password": "<app password>"},
+    #  {"name": "proton", "address": "me@proton.me", "host": "192.168.0.x",
+    #   "port": 143, "security": "starttls", "verify_tls": false,
+    #   "username": "me@proton.me", "password": "<bridge password>"}]'
+    # Silva only reads (never deletes or moves mail on the server).
+    mail_accounts: list[dict[str, Any]] = []
+    # Where the downloaded .eml files go (default: <STORAGE_ROOT>/_mail).
+    mail_dir: str = ""
+    mail_sync_minutes: int = 5
+    # Messages downloaded per mailbox per round (new mail first, then
+    # older mail until everything is in).
+    mail_batch_size: int = 200
+    # File document attachments (PDFs, scans) like uploads.
+    mail_file_attachments: bool = True
+    # Push a notification for new mail Silva judges important.
+    mail_notify: bool = True
+
+    @property
+    def mail_path(self) -> Path:
+        return Path(self.mail_dir) if self.mail_dir else self.storage_path / "_mail"
 
     @property
     def caldav_configured(self) -> bool:

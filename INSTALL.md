@@ -28,8 +28,11 @@ Where each command runs:
 
 - **chupapi** — the Proxmox host 192.168.0.50, as root (no `sudo` — it
   isn't installed there).
-- **hooyah** — the Proxmox host 192.168.0.10, as root (`ssh
-  root@192.168.0.10` from chupapi works: they're one cluster).
+- **hooyah** — the Proxmox host 192.168.0.10, as root. From chupapi:
+  `ssh -o HostKeyAlias=hooyah -o UserKnownHostsFile=/etc/pve/nodes/hooyah/ssh_known_hosts root@192.168.0.10`
+  (Proxmox 9 keeps each node's host key there, not in `known_hosts`, so a
+  plain `ssh root@192.168.0.10` fails with "Host key verification
+  failed"). The same goes the other way, hooyah → chupapi.
 - **CT** — inside the container (`pct enter 119` on hooyah; you are root).
 - **laptop** — PowerShell on the Windows laptop.
 
@@ -87,19 +90,22 @@ cat >> /etc/fstab <<'EOF'
 192.168.0.50:/datapool/silva/backups /mnt/silva/backups nfs4 rw,hard,_netdev 0 0
 EOF
 systemctl daemon-reload
-mount -a
+mount /mnt/silva/files
+mount /mnt/silva/backups
 ```
 
 Check:
 
 ```bash
 findmnt -t nfs4
-touch /mnt/silva/backups/.nfs-test && ls -ln /mnt/silva/backups/.nfs-test && rm /mnt/silva/backups/.nfs-test
+setpriv --reuid=100000 --regid=100000 --clear-groups touch /mnt/silva/backups/.nfs-test && ls -ln /mnt/silva/backups/.nfs-test && rm /mnt/silva/backups/.nfs-test
+setpriv --reuid=101000 --regid=101000 --clear-groups touch /mnt/silva/files/.nfs-test && ls -ln /mnt/silva/files/.nfs-test && rm /mnt/silva/files/.nfs-test
 ```
 
-Both mounts are listed. (The test file is owned by `65534` — root on
-hooyah is "squashed" to nobody on the share, which is fine: only the
-container's users write there.)
+Both mounts are listed, and the test files are owned by `100000` and
+`101000`: the container's root and its API user can write. (Root on
+hooyah itself can't — it is "squashed" to nobody on the share — that's
+intended.)
 
 The folder the deploy uses to ask hooyah for a snapshot (section 8):
 
@@ -596,12 +602,13 @@ journalctl -u 'actions.runner.*' -f
 **Snapshots per deploy (hooyah).** The CT can't snapshot itself:
 `deploy.sh` writes a request into `/data/deploy` and this unit on hooyah
 makes the snapshots (keeping the 10 newest `deploy…` ones). It reaches
-chupapi over the cluster's root SSH.
+chupapi over the cluster's root SSH (with the node's host key from
+`/etc/pve/nodes/chupapi/ssh_known_hosts`).
 
 Check that SSH first:
 
 ```bash
-ssh -o BatchMode=yes root@192.168.0.50 zfs list datapool/silva/files
+ssh -o HostKeyAlias=chupapi -o UserKnownHostsFile=/etc/pve/nodes/chupapi/ssh_known_hosts -o BatchMode=yes root@192.168.0.50 zfs list datapool/silva/files
 ```
 
 ```bash
@@ -617,10 +624,10 @@ rm -f "$dir/.snapshot-request" "$dir/.snapshot-done"
 commit=$(echo "$token" | cut -d- -f1 | tr -cd 'A-Za-z0-9' | cut -c1-7)
 snap="deploy$(date +%Y%m%d%H%M%S)${commit:+_$commit}"
 pct snapshot 119 "$snap" --description "before deploy $token"
-ssh -o BatchMode=yes root@192.168.0.50 zfs snapshot "datapool/silva/files@$snap"
+ssh -o HostKeyAlias=chupapi -o UserKnownHostsFile=/etc/pve/nodes/chupapi/ssh_known_hosts -o BatchMode=yes root@192.168.0.50 zfs snapshot "datapool/silva/files@$snap"
 # keep the 10 newest deploy snapshots on both sides
 pct listsnapshot 119 | grep -o 'deploy[0-9]\{14\}[A-Za-z0-9_]*' | sort | head -n -10 | xargs -r -n1 pct delsnapshot 119
-ssh -o BatchMode=yes root@192.168.0.50 \
+ssh -o HostKeyAlias=chupapi -o UserKnownHostsFile=/etc/pve/nodes/chupapi/ssh_known_hosts -o BatchMode=yes root@192.168.0.50 \
   "zfs list -H -t snapshot -o name -s creation datapool/silva/files | grep '@deploy' | head -n -10 | xargs -r -n1 zfs destroy"
 echo "$token $snap" > "$dir/.snapshot-done"
 chmod 644 "$dir/.snapshot-done"
@@ -655,7 +662,7 @@ systemctl is-active silva-snapshot.path
 echo test-1 > /var/lib/silva-deploy/.snapshot-request; sleep 10
 cat /var/lib/silva-deploy/.snapshot-done
 pct listsnapshot 119
-ssh root@192.168.0.50 zfs list -t snapshot -o name datapool/silva/files | grep deploy
+ssh -o HostKeyAlias=chupapi -o UserKnownHostsFile=/etc/pve/nodes/chupapi/ssh_known_hosts root@192.168.0.50 zfs list -t snapshot -o name datapool/silva/files | grep deploy
 ```
 
 `.snapshot-done` holds `test-1 deploy<timestamp>_test`; the snapshot is
@@ -683,7 +690,7 @@ pct listsnapshot 119
 SNAP=deploy20261210093000_abc1234
 pct stop 119
 pct rollback 119 "$SNAP"
-ssh root@192.168.0.50 zfs rollback -r "datapool/silva/files@$SNAP"
+ssh -o HostKeyAlias=chupapi -o UserKnownHostsFile=/etc/pve/nodes/chupapi/ssh_known_hosts root@192.168.0.50 zfs rollback -r "datapool/silva/files@$SNAP"
 pct start 119
 ```
 
@@ -697,45 +704,25 @@ Then revert or fix the bad commit on `development` — the next push
 deploys again. (The database alone can also go back with the pre-deploy
 dump: `pg_restore … --clean --if-exists` as in 5a.)
 
-## 9. The app: release build for the server (laptop)
+## 9. The app: built by GitHub (phone)
 
-The repo builds two Android apps that install side by side
-(`app.config.js`): **Silva** (release, talks to the server) and **Silva
-Dev** (development build, loads JavaScript from the laptop — see the UI
-README). Same Android Studio setup as for the dev build.
+`silva-assist-ui/.github/workflows/android.yml` builds the Android apps on
+GitHub — no Android Studio needed:
 
-Build the release APK pointed at the server (PowerShell, in
-`C:\github\silva\silva-assist-ui`):
+- every push to `development` in silva-assist-ui → **Silva** (release build,
+  talks to `https://silva.taile3e54e.ts.net`, no laptop needed);
+- Actions → **Android builds** → Run workflow → `development` or `both` →
+  also **Silva Dev** (the development build, for `npm start` on the laptop).
 
-```powershell
-$env:APP_VARIANT = "release"
-$env:EXPO_PUBLIC_API_URL = "https://silva.taile3e54e.ts.net"
-npx expo prebuild --platform android --clean
-cd android
-.\gradlew assembleRelease
-cd ..
-```
+Each run publishes a GitHub release `android-<n>` with the APK(s). On the
+Fold: open the repo's **Releases** in the browser or GitHub app (logged in,
+the repo is private) → download `silva-<sha>.apk` → open it → Install
+(allow "install unknown apps" for the browser once). Updates install over
+the previous one; your login and settings stay. The 5 newest Android
+releases are kept.
 
-Install on the Fold (USB debugging on, cable connected):
-
-```powershell
-adb install -r android\app\build\outputs\apk\release\app-release.apk
-```
-
-(Or copy `app-release.apk` to the phone and open it.) An update is the
-same build + `adb install -r`; your login and settings stay.
-
-The APK is signed with the Expo template's debug key — fine for your own
-phone, and every rebuild uses the same key so updates install over it.
-
-Back to development afterwards (regenerates `android/` as Silva Dev):
-
-```powershell
-Remove-Item Env:APP_VARIANT
-Remove-Item Env:EXPO_PUBLIC_API_URL
-npx expo prebuild --platform android --clean
-npx expo run:android --device
-```
+Both apps install side by side and are signed with the Expo template's
+debug key — fine for your own phone, and every build uses the same key.
 
 On the phone, in **Silva**: log in → Settings → Notifications → Turn on →
 Send test notification. Settings → Voice → Open assistant settings →
@@ -827,3 +814,385 @@ ls -lh /datapool/silva/backups/
 ```bash
 pvesm list local --content backup | grep vzdump-lxc-119
 ```
+
+## 11. Monitoring (chupapi)
+
+Every 5 minutes chupapi checks that the API answers, that last night's
+database dump exists and (once section 12 is done) that the off-site backup
+ran. Alerts go through chupapi's `/usr/local/bin/notify` helper (same ntfy
+topic as ZFS/SMART; problems at priority 4, recoveries at 3): once when something breaks, every 6 hours while it
+stays broken, and once when it recovers. (Script also in the API repo:
+`scripts/chupapi/silva-healthcheck.sh`.)
+
+```bash
+cat > /usr/local/sbin/silva-healthcheck <<'EOF'
+#!/bin/sh
+# Silva health check for chupapi (root, systemd timer every 5 minutes).
+# Alerts via chupapi's /usr/local/bin/notify helper: once when a
+# check starts failing, again every 6 hours while it keeps failing, and a
+# "recovered" message when it passes again.
+set -u
+
+URL="https://silva.taile3e54e.ts.net/health"
+BACKUPS=/datapool/silva/backups
+OFFSITE_STAMP=/var/lib/silva-offsite/last-success
+STATE=/var/lib/silva-healthcheck
+REPEAT=21600   # seconds between repeated alerts
+
+mkdir -p "$STATE"
+now=$(date +%s)
+
+notify() { # title, message, priority (high|default), tags
+  case "$3" in high) p=4 ;; *) p=3 ;; esac
+  printf '%s\n' "$2" | /usr/local/bin/notify -t "$1" -p "$p" -g "$4"
+}
+
+# check NAME OK MESSAGE
+check() {
+  name=$1 ok=$2 msg=$3 file="$STATE/$1"
+  if [ "$ok" = yes ]; then
+    if [ -f "$file" ]; then
+      rm -f "$file"
+      notify "Silva: $name OK again" "$name recovered." default white_check_mark
+    fi
+    return
+  fi
+  last=$(cat "$file" 2>/dev/null || echo 0)
+  if [ $((now - last)) -ge $REPEAT ]; then
+    echo "$now" > "$file"
+    notify "Silva: $name" "$msg" high warning
+  fi
+  echo "FAIL $name: $msg"
+}
+
+# 1. API reachable and healthy (3 tries, so a deploy restart doesn't alert)
+ok=no
+for i in 1 2 3; do
+  if curl -fsS -m 15 "$URL" >/dev/null 2>&1; then ok=yes; break; fi
+  sleep 30
+done
+check api "$ok" "$URL is not answering (CT 119 on hooyah)."
+
+# 2. Newest database dump younger than 26 hours
+newest=$(find "$BACKUPS" -maxdepth 1 -name '*.dump' -printf '%T@\n' 2>/dev/null | sort -n | tail -1 | cut -d. -f1)
+if [ -n "$newest" ] && [ $((now - newest)) -lt 93600 ]; then ok=yes; else ok=no; fi
+check backup "$ok" "No database dump in $BACKUPS from the last 26 hours."
+
+# 3. Off-site backup succeeded in the last 50 hours (only once it is set up)
+if [ -f /root/.config/silva-offsite.env ]; then
+  last=$(cat "$OFFSITE_STAMP" 2>/dev/null || echo 0)
+  if [ $((now - last)) -lt 180000 ]; then ok=yes; else ok=no; fi
+  check offsite "$ok" "No successful off-site backup in the last 50 hours (journalctl -u silva-offsite)."
+fi
+exit 0
+EOF
+chmod 755 /usr/local/sbin/silva-healthcheck
+
+cat > /etc/systemd/system/silva-healthcheck.service <<'EOF'
+[Unit]
+Description=Silva health check
+After=network-online.target tailscaled.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/silva-healthcheck
+EOF
+
+cat > /etc/systemd/system/silva-healthcheck.timer <<'EOF'
+[Unit]
+Description=Silva health check every 5 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now silva-healthcheck.timer
+```
+
+Check it ran clean (no `FAIL` lines):
+
+```bash
+systemctl start silva-healthcheck.service; journalctl -u silva-healthcheck -n 5 --no-pager
+```
+
+Alert test — stop the API on hooyah for a few minutes:
+
+```bash
+pct exec 119 -- docker stop silva-api-1
+```
+
+→ within ~7 minutes an ntfy "Silva: api" alert. Then start it again and
+wait for "Silva: api OK again":
+
+```bash
+pct exec 119 -- docker start silva-api-1
+```
+
+## 12. Off-site backup (chupapi)
+
+Everything above lives in the house (chupapi + hooyah). This copies the
+uploaded files and the database dumps, encrypted, to a Hetzner Storage Box
+every night with restic, keeping 7 daily, 4 weekly and 6 monthly versions.
+
+**Storage Box** (one-time, in the browser): Hetzner Robot → Storage Box →
+order BX11 (1 TB) → in its settings turn on **SSH support** and
+**External reachability**, and set a password. Note the username (`uXXXXXX`).
+
+Install restic and give chupapi an SSH key for the box (enter the box
+password once):
+
+```bash
+apt install -y restic
+ssh-keygen -t ed25519 -N '' -f /root/.ssh/silva-offsite
+BOX=uXXXXXX
+cat /root/.ssh/silva-offsite.pub | ssh -p 23 $BOX@$BOX.your-storagebox.de install-ssh-key
+cat >> /root/.ssh/config <<EOF
+
+Host silva-offsite
+    HostName $BOX.your-storagebox.de
+    User $BOX
+    Port 23
+    IdentityFile /root/.ssh/silva-offsite
+EOF
+```
+
+Check the key works (no password prompt):
+
+```bash
+ssh silva-offsite ls
+```
+
+Repository password and settings — **store a copy of the password in your
+password manager**; without it the backup can't be read:
+
+```bash
+mkdir -p /root/.config && chmod 700 /root/.config
+openssl rand -base64 32 > /root/.config/silva-offsite.pass
+chmod 600 /root/.config/silva-offsite.pass
+cat > /root/.config/silva-offsite.env <<'EOF'
+RESTIC_REPOSITORY=sftp:silva-offsite:silva-restic
+RESTIC_PASSWORD_FILE=/root/.config/silva-offsite.pass
+EOF
+chmod 600 /root/.config/silva-offsite.env
+set -a; . /root/.config/silva-offsite.env; set +a
+restic init
+cat /root/.config/silva-offsite.pass
+```
+
+Script and nightly timer (script also in the API repo:
+`scripts/chupapi/silva-offsite.sh`):
+
+```bash
+cat > /usr/local/sbin/silva-offsite <<'EOF'
+#!/bin/sh
+# Nightly off-site backup of Silva's files and database dumps with restic
+# (chupapi, root). Settings in /root/.config/silva-offsite.env.
+set -eu
+. /root/.config/silva-offsite.env
+export RESTIC_REPOSITORY RESTIC_PASSWORD_FILE
+
+restic backup --tag silva --host chupapi \
+  /datapool/silva/files /datapool/silva/backups
+restic forget --tag silva --host chupapi --prune \
+  --keep-daily 7 --keep-weekly 4 --keep-monthly 6
+# Sundays: verify 5% of the data as well
+if [ "$(date +%u)" = 7 ]; then restic check --read-data-subset=5%; fi
+
+mkdir -p /var/lib/silva-offsite
+date +%s > /var/lib/silva-offsite/last-success
+EOF
+chmod 755 /usr/local/sbin/silva-offsite
+
+cat > /etc/systemd/system/silva-offsite.service <<'EOF'
+[Unit]
+Description=Silva off-site backup (restic)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/silva-offsite
+Nice=10
+IOSchedulingClass=idle
+EOF
+
+cat > /etc/systemd/system/silva-offsite.timer <<'EOF'
+[Unit]
+Description=Silva off-site backup nightly
+
+[Timer]
+OnCalendar=*-*-* 04:30
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now silva-offsite.timer
+```
+
+First run now (the first upload takes a while):
+
+```bash
+systemctl start silva-offsite.service; journalctl -u silva-offsite -n 20 --no-pager
+```
+
+Check the snapshot is there:
+
+```bash
+set -a; . /root/.config/silva-offsite.env; set +a; restic snapshots
+```
+
+A failed or missed run shows up as an ntfy "Silva: offsite" alert (section
+11) after 50 hours.
+
+**Restore** (example: one folder of files, to a temporary place):
+
+```bash
+set -a; . /root/.config/silva-offsite.env; set +a
+restic restore latest --target /tmp/silva-restore --include /datapool/silva/files/bills
+```
+
+A database dump restores the same way (`--include /datapool/silva/backups`),
+then load it with `pg_restore … --clean --if-exists` as in 5a.
+
+## 13. Mail: two Gmail mailboxes and Proton (hooyah + CT 119)
+
+Silva downloads every mailbox once (newest mail first, then the backlog,
+a few hundred messages per round, resuming after restarts), keeps the
+raw mail under `/data/files/_mail`, sorts senders into categories, files
+PDF/scan attachments like uploads and pushes a notification for new
+important mail. It **only reads**: nothing is deleted, moved or marked
+read on Gmail/Proton.
+
+### 13a. Gmail (per account, in the browser)
+
+1. Google account → Security → 2-Step Verification must be on.
+2. Google account → Security → App passwords (or
+   <https://myaccount.google.com/apppasswords>) → name it "Silva" →
+   copy the 16-character password (spaces don't matter).
+
+Gmail allows about 2.5 GB of IMAP download per day; a large mailbox
+simply continues the next day.
+
+### 13b. Proton Mail Bridge in its own container (hooyah)
+
+Proton mail is only reachable through Proton Mail Bridge (needs a paid
+plan). It runs in CT 120 `mailbridge` and is only reachable from CT 119
+over Tailscale.
+
+```bash
+pct create 120 local:vztmpl/debian-13-standard_13.1-2_amd64.tar.zst \
+  --hostname mailbridge \
+  --cores 2 --memory 2048 --swap 512 \
+  --rootfs local-lvm:16 \
+  --net0 name=eth0,bridge=vmbr0,ip=dhcp \
+  --unprivileged 1 --features nesting=1,keyctl=1 \
+  --ostype debian --onboot 1
+pct set 120 -dev0 /dev/net/tun
+pct start 120
+pct enter 120
+```
+
+Inside CT 120 (Bridge needs a keyring: `pass` with a GPG key without a
+passphrase, for a dedicated user):
+
+```bash
+apt update && apt install -y curl gnupg pass socat
+# Current .deb link: https://proton.me/mail/bridge (Linux → .deb)
+curl -fLo /tmp/bridge.deb "<link to protonmail-bridge_…_amd64.deb>"
+apt install -y /tmp/bridge.deb
+useradd -m -s /bin/bash bridge
+su - bridge -c 'gpg --batch --passphrase "" --quick-gen-key "Bridge <bridge@localhost>" default default never'
+su - bridge -c 'pass init "Bridge <bridge@localhost>"'
+su - bridge -c 'protonmail-bridge --cli'
+```
+
+In the Bridge CLI: `login` (your Proton address, password, 2FA code),
+wait for "Account … was added successfully", then `info` — note the
+**IMAP username and password** (Bridge's own password, not your Proton
+password), then `exit`.
+
+Bridge as a service, plus socat to make its IMAP port (only on
+127.0.0.1) reachable on the CT's Tailscale address:
+
+```bash
+cat > /etc/systemd/system/protonmail-bridge.service <<'UNIT'
+[Unit]
+Description=Proton Mail Bridge
+After=network-online.target
+
+[Service]
+User=bridge
+ExecStart=/usr/bin/protonmail-bridge --noninteractive
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+curl -fsSL https://tailscale.com/install.sh | sh
+tailscale up --advertise-tags=tag:mailbridge --hostname=mailbridge
+TSIP=$(tailscale ip -4)
+cat > /etc/systemd/system/bridge-imap.service <<UNIT
+[Unit]
+Description=Bridge IMAP on the tailnet
+After=protonmail-bridge.service tailscaled.service
+Requires=protonmail-bridge.service
+
+[Service]
+ExecStart=/usr/bin/socat TCP-LISTEN:1143,bind=$TSIP,fork,reuseaddr TCP:127.0.0.1:1143
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable --now protonmail-bridge bridge-imap
+```
+
+Check (Bridge needs a minute to start):
+
+```bash
+systemctl is-active protonmail-bridge bridge-imap
+ss -ltnp | grep 1143
+tailscale ip -4
+```
+
+Tailscale policy: add `"tag:mailbridge": ["autogroup:admin"]` to
+`tagOwners` and this grant:
+
+```json
+{ "src": ["tag:silva"], "dst": ["tag:mailbridge"], "ip": ["tcp:1143"] }
+```
+
+### 13c. Tell Silva (CT 119)
+
+Add one line to `/opt/silva/api/.env` (one line, single quotes around
+the JSON; `address` is what Silva shows):
+
+```bash
+MAIL_ACCOUNTS='[{"name": "gmail", "address": "you@gmail.com", "host": "imap.gmail.com", "username": "you@gmail.com", "password": "abcdabcdabcdabcd"}, {"name": "gmail2", "address": "other@gmail.com", "host": "imap.gmail.com", "username": "other@gmail.com", "password": "efghefghefghefgh"}, {"name": "proton", "address": "you@proton.me", "host": "mailbridge.taile3e54e.ts.net", "port": 1143, "security": "starttls", "verify_tls": false, "username": "you@proton.me", "password": "<Bridge IMAP password>"}]'
+```
+
+Then restart the API:
+
+```bash
+cd /opt/silva/api && docker compose -f docker-compose.prod.yml up -d api
+```
+
+Check the download is running (`stored` grows, `error` stays empty):
+
+```bash
+docker compose -f docker-compose.prod.yml logs --since 5m api | grep -i mail
+```
+
+In the app: Chat → ☰ → Mail → Mailboxes. Downloading years of mail takes
+a while (hours to a day); sorting senders and indexing follow behind it.

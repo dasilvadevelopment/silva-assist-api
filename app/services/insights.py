@@ -192,6 +192,12 @@ async def briefing_facts(session: AsyncSession, day: date | None = None) -> dict
     yesterday = await spent_on(session, day - timedelta(days=1))
     if yesterday["count"]:
         facts["spent_yesterday"] = yesterday
+    if get_settings().mail_accounts:
+        from app.services import mail
+
+        mail_facts = await mail.briefing_facts(session)
+        if mail_facts["important_mail_last_24h"]:
+            facts.update(mail_facts)
     return facts
 
 
