@@ -331,7 +331,7 @@ pages used), `event: confirm` (a proposed change).
 | `start_workout`, `update_workout`, `delete_workout`, `workout_today`, `workout_history` | workouts with energy (1–5), plan and suggested weights | delete only |
 | `exercise_stats`, `personal_records` | e1RM (Epley on reps + RIR) and rep PRs for every exercise | no |
 | `list_exercises`, `create_exercise`, `update_exercise` | the global exercise list with aliases (`rdl` → Romanian deadlift) | no |
-| `save_program`, `list_programs`, `activate_program`, `delete_program` | training programs (days, sets, rep/RIR ranges, increments) | delete only |
+| `save_template`, `list_templates`, `template_history`, `update_template`, `reorder_templates`, `delete_template`, `save_workout_as_template` | versioned workout templates ("Squat day": sets, rep/RIR ranges, increments) in a rotation | delete only |
 | `search_mail`, `recent_mail`, `read_mail`, `mail_overview`, `mail_senders`, `set_mail_sender` | downloaded mail (Gmail, Proton): search, read, categories per sender, which senders notify | no |
 | `body_days` | watch data from Health Connect (Garmin): sleep, steps, heart rate, calories | no |
 
@@ -372,6 +372,18 @@ today's working weight (planned, or last time's) is a warmup. A working
 set without RIR is logged and Silva asks for it. Suggestions are double
 progression: all planned sets at the top of the rep range at (or easier
 than) the planned RIR → + increment, else same weight, more reps.
+
+Workout templates ("these 5 exercises are my squat day") are reused in a
+rotation: the next workout is the template after the one done last, no
+weekdays. Templates are versioned: changing the plan (an exercise added,
+removed, swapped or moved, or other sets/reps/RIR/increment) makes v2,
+v3 … and old versions never change, so each workout keeps pointing at
+exactly what was planned and `GET /api/training/templates/{id}` lists
+what changed per version. Renames, notes and archiving are edited in
+place. A logged workout can be saved as a template (or a new version)
+with `POST /api/training/sessions/{id}/template`. Migration 0013 turns
+every program day into a v1 template (days of inactive programs
+archived).
 
 ```bash
 curl "$API/api/nutrition/day" -H "$AUTH"

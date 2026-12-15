@@ -1,4 +1,4 @@
-"""Training: exercises, programs, workouts and their sets.
+"""Training: exercises, workout templates, workouts and their sets.
 
 Logging is built for the gym floor: "rdl 40x6 rir 2", "squat 60x5 wu,
 80x3 wu, 100x5x3 @2" — in chat, by voice or in the Training tab's quick
@@ -37,11 +37,11 @@ from app.models.assistant import KeyValue
 from app.models.health import (
     BodyDaily,
     Exercise,
-    Program,
-    ProgramDay,
-    ProgramExercise,
+    TemplateExercise,
+    TemplateVersion,
     WorkoutSession,
     WorkoutSet,
+    WorkoutTemplate,
 )
 from app.services.nutrition import parse_day
 from app.services.planner import today, tz
@@ -49,40 +49,6 @@ from app.services.tools import Tool, ToolContext, ToolError, obj, register
 
 logger = logging.getLogger(__name__)
 
-WEEKDAYS = (
-    "monday",
-    "tuesday",
-    "wednesday",
-    "thursday",
-    "friday",
-    "saturday",
-    "sunday",
-)
-WEEKDAY_ALIASES = {
-    "mon": 0,
-    "ma": 0,
-    "maandag": 0,
-    "tue": 1,
-    "tues": 1,
-    "di": 1,
-    "dinsdag": 1,
-    "wed": 2,
-    "wo": 2,
-    "woensdag": 2,
-    "thu": 3,
-    "thurs": 3,
-    "do": 3,
-    "donderdag": 3,
-    "fri": 4,
-    "vr": 4,
-    "vrijdag": 4,
-    "sat": 5,
-    "za": 5,
-    "zaterdag": 5,
-    "sun": 6,
-    "zo": 6,
-    "zondag": 6,
-}
 WARMUP_WORDS = ("wu", "warmup", "warm-up", "warm up", "opwarm", "opwarmset", "w/u")
 #: A set lighter than this share of the working weight counts as warmup.
 WARMUP_SHARE = 0.9
@@ -611,7 +577,16 @@ def parse_sets(text: str) -> list[dict[str, Any]]:
     return sets
 
 
-# --- programs ------------------------------------------------------------------------
+# --- templates ------------------------------------------------------------------------
+#
+# A template ("Squat day") is a reusable workout. Its exercise list lives in
+# numbered versions: a structural change (exercise added, removed, swapped or
+# moved; other sets, reps, RIR or increment) makes a new version and old
+# versions never change, so every logged workout keeps pointing at exactly
+# what was planned. Slot notes and starting weights, and the template's own
+# name/notes/archived flag, are edited in place. Templates in the rotation
+# (not archived) are done in ``position`` order: the next workout is the
+# template after the one done last.
 
 
 def _range(value: Any, name: str, default: tuple[float, float]) -> tuple[float, float]:
@@ -630,66 +605,56 @@ def _range(value: Any, name: str, default: tuple[float, float]) -> tuple[float, 
     return (min(low, high), max(low, high))
 
 
-def parse_weekday(value: Any) -> int | None:
-    if value in (None, ""):
-        return None
-    if isinstance(value, int) or str(value).isdigit():
-        number = int(value)
-        if 0 <= number <= 6:
-            return number
-        raise _err("weekday must be 0 (Monday) – 6 (Sunday)")
-    text = str(value).strip().lower()
-    if text in WEEKDAYS:
-        return WEEKDAYS.index(text)
-    if text in WEEKDAY_ALIASES:
-        return WEEKDAY_ALIASES[text]
-    raise _err(f"Unknown weekday {value!r}")
+def _title(value: Any) -> str:
+    title = " ".join(str(value or "").split())[:100]
+    if not title:
+        raise _err("name is required")
+    return title
 
 
-async def _program_days(session: AsyncSession, days: Any) -> list[ProgramDay]:
-    if not isinstance(days, list) or not days:
-        raise _err("days must be a list of {name, weekday, exercises}")
+def _text(value: Any) -> str | None:
+    return str(value or "").strip() or None
+
+
+async def _build_slots(session: AsyncSession, exercises: Any) -> list[TemplateExercise]:
+    if not isinstance(exercises, list) or not exercises:
+        raise _err("exercises must be a non-empty list of {exercise, sets, reps, rir}")
     unknown: list[str] = []
-    built: list[ProgramDay] = []
-    for position, day in enumerate(days):
-        if not isinstance(day, dict):
-            raise _err("days must be a list of {name, weekday, exercises}")
-        program_day = ProgramDay(
-            name=" ".join(str(day.get("name") or f"Day {position + 1}").split())[:100],
-            weekday=parse_weekday(day.get("weekday")),
-            position=position,
-        )
-        for slot_index, slot in enumerate(day.get("exercises") or []):
-            if isinstance(slot, str):
-                slot = {"exercise": slot}
-            try:
-                exercise = await resolve_exercise(
-                    session, slot.get("exercise") or slot.get("name")
-                )
-            except TrainingError:
-                unknown.append(str(slot.get("exercise") or slot.get("name")))
-                continue
-            reps = _range(slot.get("reps"), "reps", (5, 5))
-            rir = _range(slot.get("rir"), "rir", (2, 3))
-            sets = int(_num(slot.get("sets"), "sets") or 3)
-            program_day.exercises.append(
-                ProgramExercise(
-                    exercise_id=exercise.id,
-                    exercise=exercise,
-                    position=slot_index,
-                    sets=max(1, min(sets, 20)),
-                    reps_min=int(reps[0]),
-                    reps_max=int(reps[1]),
-                    rir_min=rir[0],
-                    rir_max=rir[1],
-                    increment_kg=_num(slot.get("increment_kg"), "increment_kg"),
-                    start_weight_kg=_num(
-                        slot.get("start_weight_kg"), "start_weight_kg"
-                    ),
-                    notes=(str(slot.get("notes") or "").strip() or None),
-                )
+    built: list[TemplateExercise] = []
+    for position, slot in enumerate(exercises):
+        if isinstance(slot, (str, int)):
+            slot = {"exercise": slot}
+        if not isinstance(slot, dict):
+            raise _err("exercises must be a list of {exercise, sets, reps, rir}")
+        ident = slot.get("exercise") or slot.get("exercise_id") or slot.get("name")
+        try:
+            exercise = await resolve_exercise(session, ident)
+        except TrainingError:
+            unknown.append(str(ident))
+            continue
+        reps = _range(slot.get("reps"), "reps", (5, 5))
+        rir = _range(slot.get("rir"), "rir", (2, 3))
+        sets = int(_num(slot.get("sets"), "sets") or 3)
+        increment = _num(slot.get("increment_kg"), "increment_kg")
+        # Reading a template shows the exercise's own increment; passing that
+        # back unchanged must not count as a change.
+        if increment == exercise.increment_kg:
+            increment = None
+        built.append(
+            TemplateExercise(
+                exercise_id=exercise.id,
+                exercise=exercise,
+                position=position,
+                sets=max(1, min(sets, 20)),
+                reps_min=int(reps[0]),
+                reps_max=int(reps[1]),
+                rir_min=rir[0],
+                rir_max=rir[1],
+                increment_kg=increment,
+                start_weight_kg=_num(slot.get("start_weight_kg"), "start_weight_kg"),
+                notes=_text(slot.get("notes")),
             )
-        built.append(program_day)
+        )
     if unknown:
         raise _err(
             "Unknown exercises: "
@@ -700,103 +665,275 @@ async def _program_days(session: AsyncSession, days: Any) -> list[ProgramDay]:
     return built
 
 
-async def get_program(session: AsyncSession, ident: Any) -> Program:
-    program = None
-    if isinstance(ident, int) or str(ident).isdigit():
-        program = await session.get(Program, int(ident))
-    if program is None:
-        program = (
-            await session.execute(
-                select(Program).where(
-                    func.lower(Program.name) == str(ident or "").strip().lower()
-                )
-            )
-        ).scalar_one_or_none()
-    if program is None:
-        names = (
-            ", ".join((await session.execute(select(Program.name))).scalars())
-            or "none yet"
-        )
-        raise _err(f"No program {ident!r} (programs: {names})", 404)
-    return program
-
-
-async def active_program(session: AsyncSession) -> Program | None:
+def _structure(slot: TemplateExercise) -> tuple[Any, ...]:
+    """What makes two slots the same plan (notes and start weight don't)."""
     return (
-        await session.execute(select(Program).where(Program.active.is_(True)).limit(1))
-    ).scalar_one_or_none()
+        slot.exercise_id,
+        slot.sets,
+        slot.reps_min,
+        slot.reps_max,
+        slot.rir_min,
+        slot.rir_max,
+        slot.increment_kg,
+    )
 
 
-async def save_program(
+def latest(template: WorkoutTemplate) -> TemplateVersion | None:
+    return template.versions[-1] if template.versions else None
+
+
+async def _find_by_name(session: AsyncSession, name: str) -> WorkoutTemplate | None:
+    wanted = _norm(name)
+    for template in await list_templates(session):
+        if _norm(template.name) == wanted:
+            return template
+    return None
+
+
+async def get_template(session: AsyncSession, ident: Any) -> WorkoutTemplate:
+    """A template by id, name, or a part of the name that fits only one
+    ("squat" → "Squat day")."""
+    if isinstance(ident, int) or str(ident).strip().isdigit():
+        found = await session.get(WorkoutTemplate, int(ident))
+        if found is not None:
+            return found
+    wanted = _norm(str(ident or ""))
+    templates = await list_templates(session)
+    if wanted:
+        for template in templates:
+            if _norm(template.name) == wanted:
+                return template
+        partial = [t for t in templates if wanted in _norm(t.name)]
+        active = [t for t in partial if not t.archived]
+        for options in (active, partial):
+            if len(options) == 1:
+                return options[0]
+    names = ", ".join(t.name for t in templates) or "none yet"
+    raise _err(f"No template {ident!r} (templates: {names})", 404)
+
+
+async def list_templates(
+    session: AsyncSession, include_archived: bool = True
+) -> list[WorkoutTemplate]:
+    stmt = select(WorkoutTemplate).order_by(
+        WorkoutTemplate.archived, WorkoutTemplate.position, WorkoutTemplate.id
+    )
+    if not include_archived:
+        stmt = stmt.where(WorkoutTemplate.archived.is_(False))
+    return list((await session.execute(stmt)).scalars())
+
+
+def _apply_slots(
+    template: WorkoutTemplate, slots: list[TemplateExercise], note: Any
+) -> str:
+    """New version when the plan changed; notes/start weights in place.
+    Returns created | new_version | updated | unchanged."""
+    current = latest(template)
+    if current is not None and [_structure(s) for s in current.exercises] == [
+        _structure(s) for s in slots
+    ]:
+        changed = False
+        for old, new in zip(current.exercises, slots, strict=True):
+            if (old.notes, old.start_weight_kg) != (new.notes, new.start_weight_kg):
+                old.notes, old.start_weight_kg = new.notes, new.start_weight_kg
+                changed = True
+        return "updated" if changed else "unchanged"
+    template.versions.append(
+        TemplateVersion(
+            number=current.number + 1 if current else 1,
+            note=_text(note),
+            exercises=slots,
+        )
+    )
+    return "new_version" if current else "created"
+
+
+async def save_template(
     session: AsyncSession,
     name: Any,
-    days: Any,
-    activate: bool = True,
+    exercises: Any,
+    change_note: Any = None,
     notes: Any = None,
-) -> Program:
-    """Create a program, or replace the days of the one with this name."""
-    title = " ".join(str(name or "").split())[:100]
-    if not title:
-        raise _err("name is required")
-    built = await _program_days(session, days)
-    program = (
-        await session.execute(
-            select(Program).where(func.lower(Program.name) == title.lower())
+) -> tuple[WorkoutTemplate, str]:
+    """Create a template, or give the one with this name its new exercise
+    list (a new version when the plan changed)."""
+    title = _title(name)
+    slots = await _build_slots(session, exercises)
+    template = await _find_by_name(session, title)
+    if template is None:
+        last = (
+            await session.execute(select(func.max(WorkoutTemplate.position)))
+        ).scalar_one_or_none()
+        template = WorkoutTemplate(
+            name=title, position=(last + 1) if last is not None else 0, versions=[]
         )
-    ).scalar_one_or_none()
-    if program is None:
-        program = Program(name=title)
-        session.add(program)
-    else:
-        program.days.clear()
-        await session.flush()
-    program.days.extend(built)
+        session.add(template)
+    status = _apply_slots(template, slots, change_note)
     if notes is not None:
-        program.notes = str(notes).strip() or None
-    if activate:
-        await session.execute(Program.__table__.update().values(active=False))
-        program.active = True
+        template.notes = _text(notes)
     await session.commit()
-    return await get_program(session, program.id)
+    return await _reload(session, template.id), status
 
 
-async def activate_program(session: AsyncSession, ident: Any) -> Program:
-    program = await get_program(session, ident)
-    await session.execute(Program.__table__.update().values(active=False))
-    program.active = True
+async def _reload(session: AsyncSession, template_id: int) -> WorkoutTemplate:
+    return (
+        await session.execute(
+            select(WorkoutTemplate)
+            .where(WorkoutTemplate.id == template_id)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one()
+
+
+async def update_template(
+    session: AsyncSession, ident: Any, args: dict[str, Any]
+) -> tuple[WorkoutTemplate, str]:
+    """Rename, notes, archive/unarchive (in place); exercises → maybe a new
+    version."""
+    template = await get_template(session, ident)
+    slots = (
+        await _build_slots(session, args["exercises"])
+        if args.get("exercises") is not None
+        else None
+    )
+    status = "unchanged"
+    if args.get("name") not in (None, ""):
+        title = _title(args["name"])
+        other = await _find_by_name(session, title)
+        if other is not None and other.id != template.id:
+            raise _err(f"There is already a template called {other.name!r}", 409)
+        if title != template.name:
+            template.name, status = title, "updated"
+    if "notes" in args and _text(args.get("notes")) != template.notes:
+        template.notes, status = _text(args.get("notes")), "updated"
+    if args.get("archived") is not None and bool(args["archived"]) != template.archived:
+        template.archived, status = bool(args["archived"]), "updated"
+        if not template.archived:
+            last = (
+                await session.execute(
+                    select(func.max(WorkoutTemplate.position)).where(
+                        WorkoutTemplate.archived.is_(False),
+                        WorkoutTemplate.id != template.id,
+                    )
+                )
+            ).scalar_one_or_none()
+            template.position = (last + 1) if last is not None else 0
+    if slots is not None:
+        changed = _apply_slots(template, slots, args.get("change_note"))
+        if changed != "unchanged":
+            status = changed
     await session.commit()
-    await session.refresh(program)
-    return program
+    return await _reload(session, template.id), status
 
 
-async def delete_program(session: AsyncSession, ident: Any) -> str:
-    program = await get_program(session, ident)
-    name = program.name
-    await session.delete(program)
+async def reorder_templates(
+    session: AsyncSession, order: Any
+) -> list[WorkoutTemplate]:
+    """Put the rotation in this order (names or ids); unnamed templates
+    keep their order after them."""
+    if not isinstance(order, list) or not order:
+        raise _err("order must be a list of template names or ids")
+    wanted = [await get_template(session, ident) for ident in order]
+    rest = [
+        t
+        for t in await list_templates(session, include_archived=False)
+        if t.id not in {w.id for w in wanted}
+    ]
+    for position, template in enumerate([*dict.fromkeys(wanted), *rest]):
+        template.position = position
+    await session.commit()
+    return await list_templates(session)
+
+
+async def delete_template(session: AsyncSession, ident: Any) -> str:
+    template = await get_template(session, ident)
+    name = template.name
+    await session.delete(template)
     await session.commit()
     return name
 
 
-def slot_dict(slot: ProgramExercise) -> dict[str, Any]:
-    reps = (
-        f"{slot.reps_min}"
-        if slot.reps_min == slot.reps_max
-        else f"{slot.reps_min}-{slot.reps_max}"
+async def template_from_workout(
+    session: AsyncSession,
+    session_id: Any = None,
+    name: Any = None,
+    change_note: Any = None,
+) -> tuple[WorkoutTemplate, str]:
+    """Turn what was logged in a workout into a template (or a new version
+    of the template it was done from): per exercise, in the order done, the
+    number of working sets, the rep and RIR range and the top weight as the
+    starting weight."""
+    if session_id not in (None, ""):
+        workout = await get_session(session, session_id)
+    else:
+        workout = await open_session(session)
+        if workout is None:
+            last = (
+                await session.execute(
+                    select(WorkoutSession.id)
+                    .order_by(
+                        WorkoutSession.day.desc(), WorkoutSession.started_at.desc()
+                    )
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if last is None:
+                raise _err("No workout logged yet", 404)
+            workout = await get_session(session, last)
+    per_exercise: dict[int, list[WorkoutSet]] = {}
+    for item in workout.sets:
+        if not item.is_warmup:
+            per_exercise.setdefault(item.exercise_id, []).append(item)
+    if not per_exercise:
+        raise _err("That workout has no working sets to make a template from")
+    exercises: list[dict[str, Any]] = []
+    for exercise_id, sets in per_exercise.items():
+        reps = [s.reps for s in sets]
+        rirs = [s.rir for s in sets if s.rir is not None]
+        exercises.append(
+            {
+                "exercise": exercise_id,
+                "sets": len(sets),
+                "reps": f"{min(reps)}-{max(reps)}",
+                "rir": f"{min(rirs):g}-{max(rirs):g}" if rirs else None,
+                "start_weight_kg": max(s.weight_kg for s in sets),
+            }
+        )
+    if name in (None, ""):
+        version = (
+            await session.get(TemplateVersion, workout.template_version_id)
+            if workout.template_version_id
+            else None
+        )
+        if version is not None:
+            name = (await session.get(WorkoutTemplate, version.template_id)).name
+        elif workout.name:
+            name = workout.name
+        else:
+            raise _err("Give the template a name (e.g. 'Squat day')")
+    template, status = await save_template(
+        session,
+        name,
+        exercises,
+        change_note or f"From the workout on {workout.day:%a %d %b %Y}",
     )
-    rir = (
-        f"{slot.rir_min:g}"
-        if slot.rir_min == slot.rir_max
-        else f"{slot.rir_min:g}-{slot.rir_max:g}"
-    )
+    if workout.template_version_id is None and template.versions:
+        workout.template_version_id = latest(template).id
+        workout.name = template.name
+        await session.commit()
+    return template, status
+
+
+def slot_dict(slot: TemplateExercise) -> dict[str, Any]:
     return {
         "id": slot.id,
         "exercise_id": slot.exercise_id,
         "exercise": slot.exercise.name,
         "sets": slot.sets,
-        "reps": reps,
+        "reps": _span(slot.reps_min, slot.reps_max),
         "reps_min": slot.reps_min,
         "reps_max": slot.reps_max,
-        "rir": rir,
+        "rir": _span(slot.rir_min, slot.rir_max),
         "rir_min": slot.rir_min,
         "rir_max": slot.rir_max,
         "increment_kg": slot.increment_kg
@@ -807,59 +944,127 @@ def slot_dict(slot: ProgramExercise) -> dict[str, Any]:
     }
 
 
-def program_dict(program: Program) -> dict[str, Any]:
-    return {
-        "id": program.id,
-        "name": program.name,
-        "active": program.active,
-        "notes": program.notes,
-        "days": [
-            {
-                "id": day.id,
-                "name": day.name,
-                "weekday": day.weekday,
-                "weekday_name": WEEKDAYS[day.weekday].capitalize()
-                if day.weekday is not None
-                else None,
-                "exercises": [slot_dict(s) for s in day.exercises],
-            }
-            for day in program.days
-        ],
-    }
+def _span(low: float, high: float) -> str:
+    return f"{low:g}" if low == high else f"{low:g}-{high:g}"
 
 
-async def list_programs(session: AsyncSession) -> list[Program]:
-    return list(
-        (
-            await session.execute(
-                select(Program).order_by(Program.active.desc(), Program.name)
-            )
-        ).scalars()
+def _plan_text(slot: TemplateExercise) -> str:
+    return (
+        f"{slot.sets}×{_span(slot.reps_min, slot.reps_max)} "
+        f"@{_span(slot.rir_min, slot.rir_max)}"
     )
 
 
-async def find_program_day(
-    session: AsyncSession, ident: Any, program: Program | None = None
-) -> ProgramDay:
-    if isinstance(ident, int) or str(ident).isdigit():
-        day = await session.get(ProgramDay, int(ident))
-        if day is not None:
-            return day
-    program = program or await active_program(session)
-    if program is None:
-        raise _err("There is no active program", 404)
-    wanted = _norm(str(ident or ""))
-    try:
-        weekday = parse_weekday(ident)
-    except TrainingError:
-        weekday = None
-    for day in program.days:
-        if _norm(day.name) == wanted or (
-            weekday is not None and day.weekday == weekday
-        ):
-            return day
-    names = ", ".join(d.name for d in program.days)
-    raise _err(f"No day {ident!r} in {program.name} (days: {names})", 404)
+def version_changes(
+    old: TemplateVersion | None, new: TemplateVersion
+) -> list[str]:
+    """What changed from one version to the next, in words."""
+    if old is None:
+        return []
+
+    def keyed(version: TemplateVersion) -> dict[tuple[int, int], TemplateExercise]:
+        seen: dict[int, int] = defaultdict(int)
+        result = {}
+        for slot in version.exercises:
+            result[(slot.exercise_id, seen[slot.exercise_id])] = slot
+            seen[slot.exercise_id] += 1
+        return result
+
+    before, after = keyed(old), keyed(new)
+    changes: list[str] = []
+    for key, slot in after.items():
+        if key not in before:
+            changes.append(f"added {slot.exercise.name} ({_plan_text(slot)})")
+    for key, slot in before.items():
+        if key not in after:
+            changes.append(f"removed {slot.exercise.name}")
+    for key in before.keys() & after.keys():
+        a, b = before[key], after[key]
+        parts = []
+        if a.sets != b.sets:
+            parts.append(f"sets {a.sets} → {b.sets}")
+        if (a.reps_min, a.reps_max) != (b.reps_min, b.reps_max):
+            parts.append(
+                f"reps {_span(a.reps_min, a.reps_max)} → {_span(b.reps_min, b.reps_max)}"
+            )
+        if (a.rir_min, a.rir_max) != (b.rir_min, b.rir_max):
+            parts.append(
+                f"RIR {_span(a.rir_min, a.rir_max)} → {_span(b.rir_min, b.rir_max)}"
+            )
+        if a.increment_kg != b.increment_kg:
+            parts.append(
+                f"increment {a.increment_kg if a.increment_kg is not None else 'default'}"
+                f" → {b.increment_kg if b.increment_kg is not None else 'default'} kg"
+            )
+        if parts:
+            changes.append(f"{b.exercise.name}: {', '.join(parts)}")
+    kept_before = [k for k in before if k in after]
+    kept_after = [k for k in after if k in before]
+    if kept_before != kept_after:
+        changes.append(
+            "new order: " + ", ".join(after[k].exercise.name for k in kept_after)
+        )
+    return changes
+
+
+def version_dict(
+    version: TemplateVersion, previous: TemplateVersion | None = None
+) -> dict[str, Any]:
+    return {
+        "id": version.id,
+        "number": version.number,
+        "note": version.note,
+        "created_at": version.created_at.isoformat() if version.created_at else None,
+        "exercises": [slot_dict(s) for s in version.exercises],
+        "changes": version_changes(previous, version),
+    }
+
+
+def template_dict(template: WorkoutTemplate, history: bool = False) -> dict[str, Any]:
+    current = latest(template)
+    data: dict[str, Any] = {
+        "id": template.id,
+        "name": template.name,
+        "position": template.position,
+        "archived": template.archived,
+        "notes": template.notes,
+        "version": current.number if current else None,
+        "version_id": current.id if current else None,
+        "updated_at": current.created_at.isoformat()
+        if current and current.created_at
+        else None,
+        "exercises": [slot_dict(s) for s in current.exercises] if current else [],
+    }
+    if history:
+        versions = template.versions
+        data["versions"] = [
+            version_dict(v, versions[i - 1] if i else None)
+            for i, v in reversed(list(enumerate(versions)))
+        ]
+    return data
+
+
+async def next_template(session: AsyncSession) -> WorkoutTemplate | None:
+    """The template after the one done last, in rotation order."""
+    rotation = await list_templates(session, include_archived=False)
+    rotation = [t for t in rotation if t.versions]
+    if not rotation:
+        return None
+    ids = [t.id for t in rotation]
+    last = (
+        await session.execute(
+            select(TemplateVersion.template_id)
+            .join(
+                WorkoutSession, WorkoutSession.template_version_id == TemplateVersion.id
+            )
+            .where(TemplateVersion.template_id.in_(ids))
+            .order_by(WorkoutSession.day.desc(), WorkoutSession.started_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if last is None:
+        return rotation[0]
+    return rotation[(ids.index(last) + 1) % len(rotation)]
 
 
 # --- sessions ------------------------------------------------------------------------------
@@ -897,57 +1102,41 @@ async def open_session(session: AsyncSession) -> WorkoutSession | None:
     ).scalar_one_or_none()
 
 
-async def next_program_day(session: AsyncSession) -> ProgramDay | None:
-    """Today's day of the active program, else the day after the last one done."""
-    program = await active_program(session)
-    if program is None or not program.days:
-        return None
-    weekday = today().weekday()
-    for day in program.days:
-        if day.weekday == weekday:
-            return day
-    day_ids = [d.id for d in program.days]
-    last = (
-        await session.execute(
-            select(WorkoutSession.program_day_id)
-            .where(WorkoutSession.program_day_id.in_(day_ids))
-            .order_by(WorkoutSession.started_at.desc())
-            .limit(1)
-        )
-    ).scalar_one_or_none()
-    if last is None:
-        return program.days[0]
-    index = day_ids.index(last)
-    return program.days[(index + 1) % len(program.days)]
-
-
 async def start_session(
     session: AsyncSession,
-    program_day: Any = None,
+    template: Any = None,
     energy: Any = None,
     day: Any = None,
     notes: Any = None,
 ) -> WorkoutSession:
-    """Start a workout (or return today's unfinished one, updated)."""
+    """Start a workout (or return today's unfinished one, updated). Without
+    a template, today's new workout follows the rotation."""
     when = parse_day(day)
     workout = await open_session(session) if when == today() else None
-    plan_day: ProgramDay | None = None
-    if program_day not in (None, ""):
-        plan_day = await find_program_day(session, program_day)
-    elif workout is None:
-        plan_day = await next_program_day(session) if when == today() else None
+    plan: WorkoutTemplate | None = None
+    if template not in (None, ""):
+        plan = await get_template(session, template)
+    elif workout is None and when == today():
+        plan = await next_template(session)
     if workout is None:
         workout = WorkoutSession(day=when)
         session.add(workout)
-    if plan_day is not None:
-        workout.program_day_id = plan_day.id
-        workout.name = plan_day.name
+    if plan is not None:
+        _use_template(workout, plan)
     if energy not in (None, ""):
         workout.energy = _energy(energy)
     if notes is not None:
         workout.notes = str(notes).strip() or None
     await session.commit()
     return await get_session(session, workout.id)
+
+
+def _use_template(workout: WorkoutSession, template: WorkoutTemplate) -> None:
+    version = latest(template)
+    if version is None:
+        raise _err(f"Template {template.name!r} has no exercises yet")
+    workout.template_version_id = version.id
+    workout.name = template.name
 
 
 def _energy(value: Any) -> int:
@@ -965,9 +1154,8 @@ async def update_session(
         workout.energy = _energy(args["energy"])
     if "notes" in args:
         workout.notes = str(args.get("notes") or "").strip() or None
-    if args.get("program_day") not in (None, ""):
-        plan_day = await find_program_day(session, args["program_day"])
-        workout.program_day_id, workout.name = plan_day.id, plan_day.name
+    if args.get("template") not in (None, ""):
+        _use_template(workout, await get_template(session, args["template"]))
     if args.get("finish"):
         workout.ended_at = datetime.now(tz())
     if args.get("reopen"):
@@ -1019,7 +1207,7 @@ def _round_to(value: float, step: float) -> float:
 
 
 async def suggestion(
-    session: AsyncSession, slot: ProgramExercise, current_session_id: int | None = None
+    session: AsyncSession, slot: TemplateExercise, current_session_id: int | None = None
 ) -> dict[str, Any]:
     """Double progression for one planned exercise."""
     increment = (
@@ -1036,7 +1224,7 @@ async def suggestion(
             "reps": slot.reps_min,
             "reason": "first time: pick a weight you can do at the planned RIR"
             if slot.start_weight_kg is None
-            else "starting weight from the program",
+            else "starting weight from the template",
             "last": None,
         }
     top = max(s.weight_kg for s in last_sets)
@@ -1108,9 +1296,9 @@ async def _planned_weight(
 ) -> float | None:
     """Today's working weight for warmup detection: the plan's suggestion,
     else last time's top working weight."""
-    if workout.program_day_id:
-        day = await session.get(ProgramDay, workout.program_day_id)
-        for slot in day.exercises if day else []:
+    if workout.template_version_id:
+        version = await session.get(TemplateVersion, workout.template_version_id)
+        for slot in version.exercises if version else []:
             if slot.exercise_id == exercise.id:
                 suggested = await suggestion(session, slot, workout.id)
                 if suggested["weight_kg"]:
@@ -1291,9 +1479,13 @@ async def session_view(
 ) -> dict[str, Any]:
     """A workout with its plan (per exercise: target and suggestion) and sets."""
     plan: list[dict[str, Any]] = []
-    if workout.program_day_id:
-        day = await session.get(ProgramDay, workout.program_day_id)
-        for slot in day.exercises if day else []:
+    version = (
+        await session.get(TemplateVersion, workout.template_version_id)
+        if workout.template_version_id
+        else None
+    )
+    if version is not None:
+        for slot in version.exercises:
             done = [
                 s
                 for s in workout.sets
@@ -1310,7 +1502,9 @@ async def session_view(
         "id": workout.id,
         "day": workout.day.isoformat(),
         "name": workout.name,
-        "program_day_id": workout.program_day_id,
+        "template_id": version.template_id if version else None,
+        "template_version_id": workout.template_version_id,
+        "template_version": version.number if version else None,
         "energy": workout.energy,
         "notes": workout.notes,
         "started_at": workout.started_at.isoformat() if workout.started_at else None,
@@ -1320,14 +1514,17 @@ async def session_view(
     }
 
 
-async def plan_preview(session: AsyncSession, day: ProgramDay) -> dict[str, Any]:
+async def plan_preview(
+    session: AsyncSession, template: WorkoutTemplate
+) -> dict[str, Any]:
+    version = latest(template)
     return {
-        "program_day_id": day.id,
-        "name": day.name,
-        "weekday": day.weekday,
+        "template_id": template.id,
+        "name": template.name,
+        "version": version.number if version else None,
         "exercises": [
             {**slot_dict(slot), "suggested": await suggestion(session, slot)}
-            for slot in day.exercises
+            for slot in (version.exercises if version else [])
         ],
     }
 
@@ -1343,14 +1540,30 @@ async def history(
     if before not in (None, ""):
         stmt = stmt.where(WorkoutSession.day < parse_day(before))
     workouts = list((await session.execute(stmt)).scalars())
+    version_ids = {w.template_version_id for w in workouts if w.template_version_id}
+    versions = {
+        row.id: row
+        for row in (
+            await session.execute(
+                select(
+                    TemplateVersion.id,
+                    TemplateVersion.number,
+                    TemplateVersion.template_id,
+                ).where(TemplateVersion.id.in_(version_ids))
+            )
+        ).all()
+    } if version_ids else {}
     result = []
     for workout in workouts:
         groups = _group_sets(list(workout.sets))
+        version = versions.get(workout.template_version_id)
         result.append(
             {
                 "id": workout.id,
                 "day": workout.day.isoformat(),
                 "name": workout.name,
+                "template_id": version.template_id if version else None,
+                "template_version": version.number if version else None,
                 "energy": workout.energy,
                 "finished": workout.ended_at is not None,
                 "exercises": [
@@ -1594,7 +1807,7 @@ async def _start_workout(ctx: ToolContext, args: dict[str, Any]) -> dict[str, An
     async with ctx.session_factory() as session:
         try:
             workout = await start_session(
-                session, args.get("program_day"), args.get("energy"), args.get("day")
+                session, args.get("template"), args.get("energy"), args.get("day")
             )
             view = await session_view(session, workout)
         except TrainingError as exc:
@@ -1628,16 +1841,16 @@ async def _workout_today(ctx: ToolContext, args: dict[str, Any]) -> dict[str, An
             workout = await open_session(session)
             if workout is not None:
                 return await session_view(session, workout)
-            day = (
-                await find_program_day(session, args["program_day"])
-                if args.get("program_day")
-                else await next_program_day(session)
+            template = (
+                await get_template(session, args["template"])
+                if args.get("template")
+                else await next_template(session)
             )
         except TrainingError as exc:
             raise _wrap(exc) from exc
-        if day is None:
-            return {"note": "No workout started and no active program."}
-        return {"not_started": True, "next": await plan_preview(session, day)}
+        if template is None:
+            return {"note": "No workout started and no workout templates yet."}
+        return {"not_started": True, "next": await plan_preview(session, template)}
 
 
 async def _prepare_delete_workout(
@@ -1684,42 +1897,78 @@ async def _personal_records(ctx: ToolContext, args: dict[str, Any]) -> dict[str,
         return {"records": await records(session)}
 
 
-async def _save_program(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+async def _save_template(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     async with ctx.session_factory() as session:
         try:
-            program = await save_program(
+            template, status = await save_template(
                 session,
                 args.get("name"),
-                args.get("days"),
-                args.get("activate", True),
+                args.get("exercises"),
+                args.get("change_note"),
                 args.get("notes"),
             )
-            return {"saved": program_dict(program)}
+            return {"status": status, "template": template_dict(template)}
         except TrainingError as exc:
             raise _wrap(exc) from exc
 
 
-async def _list_programs(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+async def _list_templates(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     async with ctx.session_factory() as session:
-        return {"programs": [program_dict(p) for p in await list_programs(session)]}
+        templates = await list_templates(session, bool(args.get("include_archived")))
+        upcoming = await next_template(session)
+        return {
+            "templates": [template_dict(t) for t in templates],
+            "next": upcoming.name if upcoming else None,
+        }
 
 
-async def _activate_program(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+async def _template_history(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     async with ctx.session_factory() as session:
         try:
-            return {
-                "active": program_dict(
-                    await activate_program(session, args.get("name"))
-                )
-            }
+            template = await get_template(session, args.get("template"))
+        except TrainingError as exc:
+            raise _wrap(exc) from exc
+        return template_dict(template, history=True)
+
+
+async def _update_template(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    async with ctx.session_factory() as session:
+        try:
+            changes = {k: args[k] for k in ("name", "notes", "archived") if k in args}
+            template, status = await update_template(
+                session, args.get("template"), changes
+            )
+            return {"status": status, "template": template_dict(template)}
         except TrainingError as exc:
             raise _wrap(exc) from exc
 
 
-async def _delete_program(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+async def _reorder_templates(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     async with ctx.session_factory() as session:
         try:
-            return {"deleted": await delete_program(session, args.get("name"))}
+            templates = await reorder_templates(session, args.get("order"))
+        except TrainingError as exc:
+            raise _wrap(exc) from exc
+        return {"rotation": [t.name for t in templates if not t.archived]}
+
+
+async def _delete_template(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    async with ctx.session_factory() as session:
+        try:
+            return {"deleted": await delete_template(session, args.get("template"))}
+        except TrainingError as exc:
+            raise _wrap(exc) from exc
+
+
+async def _save_workout_as_template(
+    ctx: ToolContext, args: dict[str, Any]
+) -> dict[str, Any]:
+    async with ctx.session_factory() as session:
+        try:
+            template, status = await template_from_workout(
+                session, args.get("session_id"), args.get("name"), args.get("change_note")
+            )
+            return {"status": status, "template": template_dict(template)}
         except TrainingError as exc:
             raise _wrap(exc) from exc
 
@@ -1742,7 +1991,7 @@ SET_ITEM = obj(
     ["weight_kg", "reps"],
 )
 
-PROGRAM_SLOT = obj(
+TEMPLATE_SLOT = obj(
     {
         "exercise": {"type": "string"},
         "sets": {"type": "integer", "description": "Planned working sets"},
@@ -1829,13 +2078,13 @@ register(
     Tool(
         name="start_workout",
         description=(
-            "Start today's workout: program_day = a day name or weekday of the active "
-            "program (default: today's). energy = how energized the user feels, "
+            "Start today's workout: template = a workout template name (default: the "
+            "next one in the rotation). energy = how energized the user feels, "
             "1 (drained) – 5 (great). Returns the plan with suggested weights."
         ),
         parameters=obj(
             {
-                "program_day": {"type": "string"},
+                "template": {"type": "string"},
                 "energy": {"type": "integer", "minimum": 1, "maximum": 5},
                 "day": {
                     "type": "string",
@@ -1845,7 +2094,7 @@ register(
         ),
         run=_start_workout,
         confirm=True,
-        summarize=lambda a: f"Start workout {a.get('program_day') or ''}".strip(),
+        summarize=lambda a: f"Start workout {a.get('template') or ''}".strip(),
         label="Starting the workout…",
     )
 )
@@ -1854,7 +2103,7 @@ register(
     Tool(
         name="update_workout",
         description=(
-            "Change today's (or session_id's) workout: energy 1–5, notes, program_day, "
+            "Change today's (or session_id's) workout: energy 1–5, notes, template, "
             "finish=true when the user is done."
         ),
         parameters=obj(
@@ -1862,7 +2111,7 @@ register(
                 "session_id": {"type": "integer"},
                 "energy": {"type": "integer", "minimum": 1, "maximum": 5},
                 "notes": {"type": "string"},
-                "program_day": {"type": "string"},
+                "template": {"type": "string"},
                 "finish": {"type": "boolean"},
             }
         ),
@@ -1895,10 +2144,10 @@ register(
         description=(
             "Today's workout: planned exercises with sets/reps/RIR and the suggested "
             "weight (double progression, with last time's sets), and what's logged "
-            "(set ids). If none started: the next program day as a preview."
+            "(set ids). If none started: the next template in the rotation as a preview."
         ),
         parameters=obj(
-            {"session_id": {"type": "integer"}, "program_day": {"type": "string"}}
+            {"session_id": {"type": "integer"}, "template": {"type": "string"}}
         ),
         run=_workout_today,
         label="Reading the workout…",
@@ -2005,74 +2254,139 @@ register(
 
 register(
     Tool(
-        name="save_program",
+        name="save_template",
         description=(
-            "Create a training program, or replace the days of the program with this "
-            "name. days: [{name, weekday ('monday'…), exercises: [{exercise, sets, "
-            "reps '5' or '6-8', rir '2-3', increment_kg, start_weight_kg}]}]. Planned "
-            "sets are a guide; the user can always log more or fewer. activate "
-            "(default true) makes it the active program."
+            "Create a workout template ('Squat day'), or give an existing one (same "
+            "name) its new full exercise list. Before calling: if the user only named "
+            "exercises, fill in sensible sets/reps/RIR yourself (e.g. main lifts 3×3-6 "
+            "@1-3, variations 3×6-8 @1-2, accessories 3×8-15 @1-2), show the plan as "
+            "a short list and save only after the user agrees. To change one exercise "
+            "of an existing template, read it (list_templates) and pass the whole list "
+            "with the change. A changed plan becomes a new version (old ones are kept); "
+            "change_note = why, in the user's words. exercises: [{exercise, sets, reps "
+            "'5' or '6-8', rir '2-3', increment_kg, start_weight_kg, notes}]."
         ),
         parameters=obj(
             {
                 "name": {"type": "string"},
-                "days": {
-                    "type": "array",
-                    "items": obj(
-                        {
-                            "name": {"type": "string"},
-                            "weekday": {"type": "string"},
-                            "exercises": {"type": "array", "items": PROGRAM_SLOT},
-                        },
-                        ["name", "exercises"],
-                    ),
-                },
-                "activate": {"type": "boolean"},
-                "notes": {"type": "string"},
+                "exercises": {"type": "array", "items": TEMPLATE_SLOT},
+                "change_note": {"type": "string"},
+                "notes": {"type": "string", "description": "Notes on the template"},
             },
-            ["name", "days"],
+            ["name", "exercises"],
         ),
-        run=_save_program,
+        run=_save_template,
         confirm=True,
         summarize=lambda a: (
-            f"Save program: {a.get('name')} ({len(a.get('days') or [])} days)"
+            f"Save template: {a.get('name')} ({len(a.get('exercises') or [])} exercises)"
         ),
-        label="Saving the program…",
+        label="Saving the template…",
     )
 )
 
 register(
     Tool(
-        name="list_programs",
-        description="The training programs with their days and planned exercises.",
-        parameters=obj({}),
-        run=_list_programs,
-        label="Reading programs…",
+        name="list_templates",
+        description=(
+            "The workout templates in rotation order, each with its current version "
+            "and planned exercises, and which one is next. include_archived adds the "
+            "archived ones."
+        ),
+        parameters=obj({"include_archived": {"type": "boolean"}}),
+        run=_list_templates,
+        label="Reading templates…",
     )
 )
 
 register(
     Tool(
-        name="activate_program",
-        description="Make a program the active one.",
-        parameters=obj({"name": {"type": "string"}}, ["name"]),
-        run=_activate_program,
+        name="template_history",
+        description=(
+            "All versions of one template, newest first, with what changed in each "
+            "(added/removed exercises, sets, reps, RIR) and why."
+        ),
+        parameters=obj({"template": {"type": "string"}}, ["template"]),
+        run=_template_history,
+        label="Reading the template history…",
+    )
+)
+
+register(
+    Tool(
+        name="update_template",
+        description=(
+            "Rename a template, change its notes, or archive it (out of the rotation, "
+            "history kept) / unarchive it. Exercise changes go through save_template."
+        ),
+        parameters=obj(
+            {
+                "template": {"type": "string"},
+                "name": {"type": "string"},
+                "notes": {"type": "string"},
+                "archived": {"type": "boolean"},
+            },
+            ["template"],
+        ),
+        run=_update_template,
         confirm=True,
-        summarize=lambda a: f"Activate program: {a.get('name')}",
-        label="Activating the program…",
+        summarize=lambda a: f"Change template: {a.get('template')}",
+        label="Updating the template…",
     )
 )
 
 register(
     Tool(
-        name="delete_program",
-        description="Delete a program (logged workouts stay).",
-        parameters=obj({"name": {"type": "string"}}, ["name"]),
-        run=_delete_program,
+        name="reorder_templates",
+        description=(
+            "Set the rotation order: order = template names, first is done first. "
+            "Templates left out keep their order after these."
+        ),
+        parameters=obj(
+            {"order": {"type": "array", "items": {"type": "string"}}}, ["order"]
+        ),
+        run=_reorder_templates,
+        confirm=True,
+        summarize=lambda a: f"Rotation: {', '.join(a.get('order') or [])}",
+        label="Reordering templates…",
+    )
+)
+
+register(
+    Tool(
+        name="delete_template",
+        description=(
+            "Delete a template with all its versions (logged workouts stay). To only "
+            "take it out of the rotation, archive it with update_template."
+        ),
+        parameters=obj({"template": {"type": "string"}}, ["template"]),
+        run=_delete_template,
         confirm=True,
         destructive=True,
-        summarize=lambda a: f"Delete program: {a.get('name')}",
-        label="Deleting the program…",
+        summarize=lambda a: f"Delete template: {a.get('template')}",
+        label="Deleting the template…",
+    )
+)
+
+register(
+    Tool(
+        name="save_workout_as_template",
+        description=(
+            "Make a template from a logged workout (default: today's, else the last "
+            "one): per exercise the working sets, rep/RIR range and top weight. With "
+            "a name of an existing template, or when the workout was done from one, "
+            "it becomes a new version of it."
+        ),
+        parameters=obj(
+            {
+                "session_id": {"type": "integer"},
+                "name": {"type": "string"},
+                "change_note": {"type": "string"},
+            }
+        ),
+        run=_save_workout_as_template,
+        confirm=True,
+        summarize=lambda a: f"Save workout as template {a.get('name') or ''}".strip(),
+        label="Saving the template…",
     )
 )
 

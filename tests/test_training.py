@@ -1,5 +1,6 @@
 """Training: gym notation, exercises and aliases, warmup detection, RIR,
-e1RM/PRs, double progression, programs, and the training API."""
+e1RM/PRs, double progression, versioned workout templates, and the
+training API."""
 
 from __future__ import annotations
 
@@ -104,9 +105,9 @@ async def _log(factory, text: str, session_id=None) -> dict:
         return await training.log_sets(session, training.parse_sets(text), session_id)
 
 
-async def _past_workout(factory, days_ago: int, text: str, program_day_id=None) -> int:
+async def _past_workout(factory, days_ago: int, text: str, version_id=None) -> int:
     async with factory() as session:
-        workout = WorkoutSession(day=today() - timedelta(days=days_ago), program_day_id=program_day_id)
+        workout = WorkoutSession(day=today() - timedelta(days=days_ago), template_version_id=version_id)
         workout.ended_at = None
         session.add(workout)
         await session.commit()
@@ -178,71 +179,160 @@ class TestLogging:
             assert await training.open_session(session) is None
 
 
-def _program_days() -> list[dict]:
-    return [
-        {
-            "name": "Squat day",
-            "weekday": "monday",
-            "exercises": [
-                {"exercise": "squat", "sets": 3, "reps": "5", "rir": "2-3"},
-                {"exercise": "rdl", "sets": 2, "reps": "8-10", "rir": "1-2", "increment_kg": 5},
-            ],
-        },
-        {"name": "Bench day", "weekday": "tue", "exercises": [{"exercise": "bench", "sets": 4, "reps": "4-6"}]},
-    ]
+SQUAT_DAY = [
+    {"exercise": "squat", "sets": 3, "reps": "5", "rir": "2-3"},
+    {"exercise": "rdl", "sets": 2, "reps": "8-10", "rir": "1-2", "increment_kg": 5},
+]
+BENCH_DAY = [{"exercise": "bench", "sets": 4, "reps": "4-6"}]
+
+
+async def _templates(factory) -> tuple[training.WorkoutTemplate, training.WorkoutTemplate]:
+    async with factory() as session:
+        squat, _ = await training.save_template(session, "Squat day", SQUAT_DAY)
+        bench, _ = await training.save_template(session, "Bench day", BENCH_DAY)
+    return squat, bench
 
 
 @pytestmark_db
-class TestProgramsAndProgression:
-    async def test_save_program_and_unknown_exercises(self, session_factory) -> None:
+class TestTemplates:
+    async def test_save_and_unknown_exercises(self, session_factory) -> None:
         await _seeded(session_factory)
+        squat, bench = await _templates(session_factory)
+        data = training.template_dict(squat)
+        assert (data["version"], data["position"], data["archived"]) == (1, 0, False)
+        assert training.template_dict(bench)["position"] == 1
+        rdl = data["exercises"][1]
+        assert (rdl["exercise"], rdl["reps"], rdl["rir"], rdl["increment_kg"]) == ("Romanian deadlift", "8-10", "1-2", 5)
         async with session_factory() as session:
-            program = await training.save_program(session, "Powerbuilding", _program_days())
-            data = training.program_dict(program)
-            assert data["active"] and [d["weekday"] for d in data["days"]] == [0, 1]
-            rdl = data["days"][0]["exercises"][1]
-            assert (rdl["exercise"], rdl["reps"], rdl["rir"], rdl["increment_kg"]) == ("Romanian deadlift", "8-10", "1-2", 5)
             with pytest.raises(training.TrainingError, match="Unknown exercises: zercher"):
-                await training.save_program(
-                    session, "Other", [{"name": "A", "exercises": [{"exercise": "zercher"}]}]
-                )
-            # Same name replaces the days.
-            replaced = await training.save_program(session, "powerbuilding", _program_days()[:1])
-            assert len(replaced.days) == 1
+                await training.save_template(session, "Other", [{"exercise": "zercher"}])
+            assert [t.name for t in await training.list_templates(session)] == ["Squat day", "Bench day"]
+
+    async def test_structural_change_makes_a_version_and_keeps_the_old_one(self, session_factory) -> None:
+        await _seeded(session_factory)
+        squat, _ = await _templates(session_factory)
+        old_version_id = squat.versions[0].id
+        await _past_workout(session_factory, 3, "squat 100x5x3 @2", old_version_id)
+        async with session_factory() as session:
+            # Same plan, other notes/start weight → edited in place.
+            same = [dict(SQUAT_DAY[0], notes="belt"), SQUAT_DAY[1]]
+            template, status = await training.save_template(session, "squat DAY", same)
+            assert status == "updated" and len(template.versions) == 1
+            _, status = await training.save_template(session, "Squat day", same)
+            assert status == "unchanged"
+            # Swap RDL for leg press, more squat sets → v2.
+            changed = [
+                {"exercise": "squat", "sets": 4, "reps": "5", "rir": "2-3"},
+                {"exercise": "leg press", "sets": 3, "reps": "10-12", "rir": "1-2"},
+            ]
+            template, status = await training.save_template(
+                session, "Squat day", changed, "RDL hurt my back"
+            )
+            assert status == "new_version" and [v.number for v in template.versions] == [1, 2]
+            history = training.template_dict(template, history=True)
+            v2, v1 = history["versions"]
+            assert v2["note"] == "RDL hurt my back" and v1["changes"] == []
+            assert set(v2["changes"]) == {
+                "added Leg press (3×10-12 @1-2)",
+                "removed Romanian deadlift",
+                "Squat: sets 3 → 4",
+            }
+            assert [e["exercise"] for e in v1["exercises"]] == ["Squat", "Romanian deadlift"]
+            # The old workout still points at v1.
+            old = await training.session_view(session, await training.get_session(session, (await training.history(session))[0]["id"]))
+            assert old["template_version"] == 1 and old["template_id"] == template.id
+
+    async def test_reorder_is_a_change_too(self, session_factory) -> None:
+        await _seeded(session_factory)
+        await _templates(session_factory)
+        async with session_factory() as session:
+            template, status = await training.save_template(session, "Squat day", SQUAT_DAY[::-1])
+            assert status == "new_version"
+            changes = training.template_dict(template, history=True)["versions"][0]["changes"]
+            assert changes == ["new order: Romanian deadlift, Squat"]
+
+    async def test_rotation_follows_the_last_workout_without_weekdays(self, session_factory) -> None:
+        await _seeded(session_factory)
+        squat, bench = await _templates(session_factory)
+        async with session_factory() as session:
+            await training.save_template(session, "Deadlift day", [{"exercise": "deadlift"}])
+            assert (await training.next_template(session)).name == "Squat day"
+        await _past_workout(session_factory, 2, "squat 100x5 @2", squat.versions[0].id)
+        async with session_factory() as session:
+            assert (await training.next_template(session)).name == "Bench day"
+            # Archived templates are skipped; reorder changes what comes next.
+            await training.update_template(session, "bench", {"archived": True})
+            assert (await training.next_template(session)).name == "Deadlift day"
+            await training.update_template(session, "bench", {"archived": False})
+            await training.reorder_templates(session, ["Bench day", "Squat day"])
+            names = [t.name for t in await training.list_templates(session)]
+            assert names == ["Bench day", "Squat day", "Deadlift day"]
+            assert (await training.next_template(session)).name == "Deadlift day"
+            workout = await training.start_session(session, energy=3)
+            assert workout.name == "Deadlift day"
+
+    async def test_update_template_in_place(self, session_factory) -> None:
+        await _seeded(session_factory)
+        await _templates(session_factory)
+        async with session_factory() as session:
+            template, status = await training.update_template(
+                session, "squat", {"name": "Legs", "notes": "low bar"}
+            )
+            assert status == "updated" and template.name == "Legs" and len(template.versions) == 1
+            with pytest.raises(training.TrainingError, match="already a template"):
+                await training.update_template(session, "Legs", {"name": "bench day"})
+            assert await training.delete_template(session, "Legs") == "Legs"
+            with pytest.raises(training.TrainingError, match="No template"):
+                await training.get_template(session, "Legs")
+
+    async def test_save_workout_as_template(self, session_factory) -> None:
+        await _seeded(session_factory)
+        await _log(session_factory, "squat 60x5 wu, 100x5 @3, 100x5 @2, 100x4 @1; leg press 150x12 @2, 150x10")
+        async with session_factory() as session:
+            with pytest.raises(training.TrainingError, match="name"):
+                await training.template_from_workout(session)
+            template, status = await training.template_from_workout(session, name="Squat day")
+            assert status == "created"
+            squat, press = training.template_dict(template)["exercises"]
+            assert (squat["exercise"], squat["sets"], squat["reps"], squat["rir"], squat["start_weight_kg"]) == ("Squat", 3, "4-5", "1-3", 100)
+            # Leg press RIR unknown on one set: range from the known one.
+            assert (press["sets"], press["reps"], press["rir"]) == (2, "10-12", "2")
+            # The workout now belongs to the template; saving again → same plan.
+            workout = await training.open_session(session)
+            assert workout.template_version_id == template.versions[0].id
+            _, status = await training.template_from_workout(session)
+            assert status in ("unchanged", "updated")
 
     async def test_double_progression(self, session_factory) -> None:
         await _seeded(session_factory)
-        async with session_factory() as session:
-            program = await training.save_program(session, "P", _program_days())
-            day_id = program.days[0].id
-            slot = program.days[0].exercises[1]  # rdl 2x8-10 @1-2, +5
+        squat, _ = await _templates(session_factory)
+        version_id = squat.versions[0].id
+        slot_id = squat.versions[0].exercises[1].id  # rdl 2x8-10 @1-2, +5
         # Top of the range on both sets at RIR 2 → +5 kg, back to 8 reps.
-        await _past_workout(session_factory, 7, "rdl 80x10 @2, 80x10 @1", day_id)
+        await _past_workout(session_factory, 7, "rdl 80x10 @2, 80x10 @1", version_id)
         async with session_factory() as session:
-            slot = await session.get(type(slot), slot.id)
+            slot = await session.get(training.TemplateExercise, slot_id)
             up = await training.suggestion(session, slot)
         assert (up["weight_kg"], up["reps"]) == (85, 8)
         # Not all at the top → same weight, one more rep.
-        await _past_workout(session_factory, 3, "rdl 85x8 @2, 85x9 @2", day_id)
+        await _past_workout(session_factory, 3, "rdl 85x8 @2, 85x9 @2", version_id)
         async with session_factory() as session:
-            slot = await session.get(type(slot), slot.id)
+            slot = await session.get(training.TemplateExercise, slot_id)
             same = await training.suggestion(session, slot)
         assert (same["weight_kg"], same["reps"]) == (85, 9)
         # Ground out (RIR 0 when 1-2 was planned) → same weight.
-        await _past_workout(session_factory, 1, "rdl 85x10 @0, 85x10 @0", day_id)
+        await _past_workout(session_factory, 1, "rdl 85x10 @0, 85x10 @0", version_id)
         async with session_factory() as session:
-            slot = await session.get(type(slot), slot.id)
+            slot = await session.get(training.TemplateExercise, slot_id)
             hold = await training.suggestion(session, slot)
         assert hold["weight_kg"] == 85 and "harder" in hold["reason"]
 
     async def test_plan_drives_warmup_detection(self, session_factory) -> None:
         await _seeded(session_factory)
+        _, bench = await _templates(session_factory)
+        await _past_workout(session_factory, 7, "bench 80x6x4 @3", bench.versions[0].id)
         async with session_factory() as session:
-            program = await training.save_program(session, "P", _program_days())
-            day_id = program.days[1].id
-        await _past_workout(session_factory, 7, "bench 80x6x4 @3", day_id)
-        async with session_factory() as session:
-            workout = await training.start_session(session, day_id, energy=4)
+            workout = await training.start_session(session, "bench", energy=4)
             view = await training.session_view(session, workout)
         assert view["energy"] == 4 and view["plan"][0]["suggested"]["weight_kg"] == 82.5
         # 75 < 90 % of 82.5 → warmup; 80 isn't (≥ 74.25) → working, RIR asked.
@@ -266,6 +356,31 @@ class TestTools:
         today_view = await get_tool("workout_today").run(_ctx(session_factory), {})
         assert today_view["exercises"][0]["working_sets"] == 1
 
+    async def test_template_tools(self, session_factory) -> None:
+        await _seeded(session_factory)
+        assert get_tool("delete_template").needs_confirmation()
+        assert not get_tool("save_template").needs_confirmation()
+        ctx = _ctx(session_factory)
+        saved = await get_tool("save_template").run(
+            ctx, {"name": "Squat day", "exercises": SQUAT_DAY}
+        )
+        assert saved["status"] == "created"
+        await get_tool("save_template").run(
+            ctx, {"name": "Squat day", "exercises": SQUAT_DAY[:1], "change_note": "no RDL"}
+        )
+        listed = await get_tool("list_templates").run(ctx, {})
+        assert listed["next"] == "Squat day" and listed["templates"][0]["version"] == 2
+        history = await get_tool("template_history").run(ctx, {"template": "squat"})
+        assert history["versions"][0]["changes"] == ["removed Romanian deadlift"]
+        # Passing a template back exactly as read (incl. the shown default
+        # increments) is not a change.
+        again = await get_tool("save_template").run(
+            ctx, {"name": "Squat day", "exercises": listed["templates"][0]["exercises"]}
+        )
+        assert again["status"] == "unchanged"
+        preview = await get_tool("workout_today").run(ctx, {})
+        assert preview["next"]["name"] == "Squat day" and preview["next"]["version"] == 2
+
 
 @pytestmark_db
 class TestApi:
@@ -286,3 +401,33 @@ class TestApi:
         finished = await api_client.patch(f"/api/training/sessions/{started['id']}", json={"finish": True})
         assert finished.json()["ended_at"]
         assert (await api_client.get("/api/training/sessions")).json()[0]["exercises"][0]["working_sets"] == 1
+
+    async def test_templates_api(self, api_client, session_factory) -> None:
+        await _seeded(session_factory)
+        created = await api_client.post(
+            "/api/training/templates", json={"name": "Squat day", "exercises": SQUAT_DAY}
+        )
+        assert created.status_code == 201 and created.json()["status"] == "created"
+        template_id = created.json()["id"]
+        await api_client.post("/api/training/templates", json={"name": "Bench day", "exercises": BENCH_DAY})
+        patched = await api_client.patch(
+            f"/api/training/templates/{template_id}",
+            json={"exercises": [{"exercise": "front squat", "sets": 3, "reps": "6-8"}], "change_note": "variation block"},
+        )
+        body = patched.json()
+        assert body["status"] == "new_version" and body["version"] == 2
+        assert body["versions"][0]["note"] == "variation block" and len(body["versions"]) == 2
+        bench_id = (await api_client.get("/api/training/templates")).json()[1]["id"]
+        order = await api_client.post("/api/training/templates/order", json={"ids": [bench_id, template_id]})
+        assert [t["name"] for t in order.json()] == ["Bench day", "Squat day"]
+        today_view = (await api_client.get("/api/training/today")).json()
+        assert today_view["next"]["name"] == "Bench day"
+        started = (await api_client.post("/api/training/sessions", json={"template": "squat"})).json()
+        assert started["name"] == "Squat day" and started["template_version"] == 2
+        await api_client.post(f"/api/training/sessions/{started['id']}/quick", json={"text": "front squat 80x8 @2, 80x7 @1"})
+        saved = await api_client.post(f"/api/training/sessions/{started['id']}/template", json={})
+        assert saved.json()["status"] == "new_version" and saved.json()["version"] == 3
+        assert (await api_client.get(f"/api/training/templates/{template_id}")).json()["versions"][0]["changes"] == [
+            "Front squat: sets 3 → 2, reps 6-8 → 7-8, RIR 2-3 → 1-2"
+        ]
+        assert (await api_client.delete(f"/api/training/templates/{template_id}")).status_code == 204

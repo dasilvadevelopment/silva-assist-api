@@ -17,13 +17,13 @@ from app.models.health import (
     Exercise,
     Food,
     FoodEntry,
-    Program,
-    ProgramDay,
-    ProgramExercise,
     SavedMeal,
+    TemplateExercise,
+    TemplateVersion,
     WaterEntry,
     WorkoutSession,
     WorkoutSet,
+    WorkoutTemplate,
 )
 from app.models.mail import MailAccount, MailMessage, MailSender
 
@@ -47,13 +47,13 @@ __all__ = [
     "MailSender",
     "Memory",
     "PendingAction",
-    "Program",
-    "ProgramDay",
-    "ProgramExercise",
     "PushDevice",
     "SavedMeal",
     "SentNotification",
+    "TemplateExercise",
+    "TemplateVersion",
     "WaterEntry",
     "WorkoutSession",
     "WorkoutSet",
+    "WorkoutTemplate",
 ]

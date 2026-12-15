@@ -1,4 +1,4 @@
-"""Exercises, programs, workouts, sets and stats for the app's Health →
+"""Exercises, workout templates, workouts, sets and stats for the app's Health →
 Training screen. The user's own taps: they run directly."""
 
 from __future__ import annotations
@@ -49,21 +49,33 @@ class SlotIn(BaseModel):
     notes: str | None = None
 
 
-class DayIn(BaseModel):
+class TemplateIn(BaseModel):
     name: str = Field(min_length=1, max_length=100)
-    weekday: str | int | None = None
-    exercises: list[SlotIn] = []
-
-
-class ProgramIn(BaseModel):
-    name: str = Field(min_length=1, max_length=100)
-    days: list[DayIn] = Field(min_length=1)
-    activate: bool = True
+    exercises: list[SlotIn] = Field(min_length=1)
+    change_note: str | None = None
     notes: str | None = None
 
 
+class TemplatePatch(BaseModel):
+    name: str | None = Field(None, min_length=1, max_length=100)
+    notes: str | None = None
+    archived: bool | None = None
+    #: The whole new exercise list; a changed plan becomes a new version.
+    exercises: list[SlotIn] | None = Field(None, min_length=1)
+    change_note: str | None = None
+
+
+class OrderIn(BaseModel):
+    ids: list[int] = Field(min_length=1)
+
+
+class FromWorkoutIn(BaseModel):
+    name: str | None = Field(None, max_length=100)
+    change_note: str | None = None
+
+
 class SessionIn(BaseModel):
-    program_day: str | int | None = None
+    template: str | int | None = None
     energy: int | None = Field(None, ge=1, le=5)
     day: str | None = None
     notes: str | None = None
@@ -72,7 +84,7 @@ class SessionIn(BaseModel):
 class SessionPatch(BaseModel):
     energy: int | None = Field(None, ge=1, le=5)
     notes: str | None = None
-    program_day: str | int | None = None
+    template: str | int | None = None
     finish: bool = False
     reopen: bool = False
 
@@ -161,60 +173,103 @@ async def energy(
     return await training.energy_overview(session, max(1, min(days, 3650)))
 
 
-@router.get("/api/training/programs")
-async def programs(session: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
-    return [training.program_dict(p) for p in await training.list_programs(session)]
-
-
-@router.post("/api/training/programs", status_code=201)
-async def save_program(
-    body: ProgramIn, session: AsyncSession = Depends(get_db)
+def _template_out(
+    template: Any, status: str | None = None, history: bool = False
 ) -> dict[str, Any]:
+    data = training.template_dict(template, history=history)
+    if status is not None:
+        data["status"] = status
+    return data
+
+
+@router.get("/api/training/templates")
+async def templates(
+    archived: bool = True, session: AsyncSession = Depends(get_db)
+) -> list[dict[str, Any]]:
+    """Templates in rotation order (archived ones last)."""
+    return [
+        training.template_dict(t) for t in await training.list_templates(session, archived)
+    ]
+
+
+@router.post("/api/training/templates", status_code=201)
+async def save_template(
+    body: TemplateIn, session: AsyncSession = Depends(get_db)
+) -> dict[str, Any]:
+    """Create a template, or a new version of the one with this name."""
     try:
-        program = await training.save_program(
+        template, status = await training.save_template(
             session,
             body.name,
-            [d.model_dump() for d in body.days],
-            body.activate,
+            [s.model_dump() for s in body.exercises],
+            body.change_note,
             body.notes,
         )
-        return training.program_dict(program)
+        return _template_out(template, status)
     except training.TrainingError as exc:
         raise _fail(exc) from exc
 
 
-@router.post("/api/training/programs/{program_id}/activate")
-async def activate_program(
-    program_id: int, session: AsyncSession = Depends(get_db)
-) -> dict[str, Any]:
+@router.post("/api/training/templates/order")
+async def reorder_templates(
+    body: OrderIn, session: AsyncSession = Depends(get_db)
+) -> list[dict[str, Any]]:
     try:
-        return training.program_dict(
-            await training.activate_program(session, program_id)
+        return [
+            training.template_dict(t)
+            for t in await training.reorder_templates(session, body.ids)
+        ]
+    except training.TrainingError as exc:
+        raise _fail(exc) from exc
+
+
+@router.get("/api/training/templates/{template_id}")
+async def get_template(
+    template_id: int, session: AsyncSession = Depends(get_db)
+) -> dict[str, Any]:
+    """One template with all its versions and what changed in each."""
+    try:
+        return _template_out(
+            await training.get_template(session, template_id), history=True
         )
     except training.TrainingError as exc:
         raise _fail(exc) from exc
 
 
-@router.delete("/api/training/programs/{program_id}", status_code=204)
-async def delete_program(
-    program_id: int, session: AsyncSession = Depends(get_db)
+@router.patch("/api/training/templates/{template_id}")
+async def update_template(
+    template_id: int, body: TemplatePatch, session: AsyncSession = Depends(get_db)
+) -> dict[str, Any]:
+    try:
+        changes = body.model_dump(exclude_unset=True)
+        if body.exercises is not None:
+            changes["exercises"] = [s.model_dump() for s in body.exercises]
+        template, status = await training.update_template(session, template_id, changes)
+        return _template_out(template, status, history=True)
+    except training.TrainingError as exc:
+        raise _fail(exc) from exc
+
+
+@router.delete("/api/training/templates/{template_id}", status_code=204)
+async def delete_template(
+    template_id: int, session: AsyncSession = Depends(get_db)
 ) -> None:
     try:
-        await training.delete_program(session, program_id)
+        await training.delete_template(session, template_id)
     except training.TrainingError as exc:
         raise _fail(exc) from exc
 
 
 @router.get("/api/training/today")
 async def today(session: AsyncSession = Depends(get_db)) -> dict[str, Any]:
-    """Today's open workout, or a preview of the next program day."""
+    """Today's open workout, or a preview of the next template."""
     workout = await training.open_session(session)
     if workout is not None:
         return {"session": await training.session_view(session, workout), "next": None}
-    day = await training.next_program_day(session)
+    template = await training.next_template(session)
     return {
         "session": None,
-        "next": await training.plan_preview(session, day) if day else None,
+        "next": await training.plan_preview(session, template) if template else None,
     }
 
 
@@ -231,7 +286,7 @@ async def start_session(
 ) -> dict[str, Any]:
     try:
         workout = await training.start_session(
-            session, body.program_day, body.energy, body.day, body.notes
+            session, body.template, body.energy, body.day, body.notes
         )
         return await training.session_view(session, workout)
     except training.TrainingError as exc:
@@ -269,6 +324,20 @@ async def delete_session(
 ) -> None:
     try:
         await training.delete_session(session, session_id)
+    except training.TrainingError as exc:
+        raise _fail(exc) from exc
+
+
+@router.post("/api/training/sessions/{session_id}/template", status_code=201)
+async def save_as_template(
+    session_id: int, body: FromWorkoutIn, session: AsyncSession = Depends(get_db)
+) -> dict[str, Any]:
+    """Make a template (or a new version) from what this workout logged."""
+    try:
+        template, status = await training.template_from_workout(
+            session, session_id, body.name, body.change_note
+        )
+        return _template_out(template, status)
     except training.TrainingError as exc:
         raise _fail(exc) from exc
 

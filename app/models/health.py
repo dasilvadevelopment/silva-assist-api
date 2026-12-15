@@ -11,8 +11,9 @@ Nutrition
 
 Training
     ``exercises`` is the global exercise list (with aliases such as "rdl").
-    A ``program`` has days with planned exercises (sets, rep range, RIR
-    range, increment). A ``workout_session`` is one gym visit; its
+    A ``workout_template`` ("Squat day") has numbered ``template_versions``,
+    each a frozen list of planned exercises (sets, rep range, RIR range,
+    increment); templates rotate in order. A ``workout_session`` is one gym visit; its
     ``workout_sets`` hold weight × reps, RIR and whether it was a warmup.
 """
 
@@ -33,6 +34,7 @@ from sqlalchemy import (
     SmallInteger,
     String,
     Text,
+    UniqueConstraint,
     func,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -213,52 +215,63 @@ class Exercise(Base):
     )
 
 
-class Program(Base):
-    __tablename__ = "programs"
+class WorkoutTemplate(Base):
+    """A reusable workout ("Squat day"). Templates rotate in ``position``
+    order; archived ones are out of the rotation but keep their history."""
+
+    __tablename__ = "workout_templates"
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
     name: Mapped[str] = mapped_column(String(100), unique=True)
-    active: Mapped[bool] = mapped_column(Boolean, default=False)
+    position: Mapped[int] = mapped_column(Integer, default=0)
+    archived: Mapped[bool] = mapped_column(Boolean, default=False)
     notes: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
 
-    days: Mapped[list[ProgramDay]] = relationship(
-        back_populates="program",
+    versions: Mapped[list[TemplateVersion]] = relationship(
+        back_populates="template",
         cascade="all, delete-orphan",
-        order_by="ProgramDay.position",
+        order_by="TemplateVersion.number",
         lazy="selectin",
     )
 
 
-class ProgramDay(Base):
-    __tablename__ = "program_days"
+class TemplateVersion(Base):
+    """A frozen exercise list of a template. A structural change (an
+    exercise added, removed, swapped or moved, or other set/rep/RIR
+    targets) makes a new version; old versions never change."""
+
+    __tablename__ = "template_versions"
+    __table_args__ = (UniqueConstraint("template_id", "number"),)
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
-    program_id: Mapped[int] = mapped_column(
-        BigInteger, ForeignKey("programs.id", ondelete="CASCADE"), index=True
+    template_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("workout_templates.id", ondelete="CASCADE"), index=True
     )
-    name: Mapped[str] = mapped_column(String(100))
-    #: 0 = Monday … 6 = Sunday; None = not tied to a weekday.
-    weekday: Mapped[int | None] = mapped_column(SmallInteger)
-    position: Mapped[int] = mapped_column(Integer, default=0)
+    number: Mapped[int] = mapped_column(Integer, default=1)
+    #: Why this version was made ("swapped leg press for hack squat").
+    note: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
 
-    program: Mapped[Program] = relationship(back_populates="days")
-    exercises: Mapped[list[ProgramExercise]] = relationship(
-        back_populates="day",
+    template: Mapped[WorkoutTemplate] = relationship(back_populates="versions")
+    exercises: Mapped[list[TemplateExercise]] = relationship(
+        back_populates="version",
         cascade="all, delete-orphan",
-        order_by="ProgramExercise.position",
+        order_by="TemplateExercise.position",
         lazy="selectin",
     )
 
 
-class ProgramExercise(Base):
-    __tablename__ = "program_exercises"
+class TemplateExercise(Base):
+    __tablename__ = "template_exercises"
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
-    day_id: Mapped[int] = mapped_column(
-        BigInteger, ForeignKey("program_days.id", ondelete="CASCADE"), index=True
+    version_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("template_versions.id", ondelete="CASCADE"), index=True
     )
     exercise_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("exercises.id", ondelete="CASCADE"), index=True
@@ -275,7 +288,7 @@ class ProgramExercise(Base):
     start_weight_kg: Mapped[float | None] = mapped_column(Float)
     notes: Mapped[str | None] = mapped_column(Text)
 
-    day: Mapped[ProgramDay] = relationship(back_populates="exercises")
+    version: Mapped[TemplateVersion] = relationship(back_populates="exercises")
     exercise: Mapped[Exercise] = relationship(lazy="joined")
 
 
@@ -284,10 +297,11 @@ class WorkoutSession(Base):
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
     day: Mapped[date] = mapped_column(Date, index=True)
-    program_day_id: Mapped[int | None] = mapped_column(
-        BigInteger, ForeignKey("program_days.id", ondelete="SET NULL")
+    #: The exact template version this workout was done from.
+    template_version_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("template_versions.id", ondelete="SET NULL"), index=True
     )
-    #: Display name kept even if the program changes ("Day 1 – Squat").
+    #: Display name kept even if the template is renamed or deleted.
     name: Mapped[str | None] = mapped_column(String(200))
     #: How energized before the workout, 1 (drained) – 5 (great).
     energy: Mapped[int | None] = mapped_column(SmallInteger)
@@ -338,11 +352,11 @@ __all__ = [
     "Exercise",
     "Food",
     "FoodEntry",
-    "Program",
-    "ProgramDay",
-    "ProgramExercise",
     "SavedMeal",
+    "TemplateExercise",
+    "TemplateVersion",
     "WaterEntry",
     "WorkoutSession",
     "WorkoutSet",
+    "WorkoutTemplate",
 ]
