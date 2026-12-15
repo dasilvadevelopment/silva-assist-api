@@ -35,7 +35,7 @@ from app.models.assistant import KeyValue, PushDevice, SentNotification
 
 logger = logging.getLogger(__name__)
 
-CHANNELS = ("Reminders", "Briefing", "Files")
+CHANNELS = ("Reminders", "Briefing", "Files", "Chat")
 VAPID_KEY = "vapid"
 #: A device whose pushes keep failing is dropped after this many tries.
 MAX_FAILURES = 10

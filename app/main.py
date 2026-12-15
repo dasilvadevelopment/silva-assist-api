@@ -31,7 +31,7 @@ from app.core.config import get_settings
 from app.core.database import async_session_factory, dispose_engine
 from app.services import auth as auth_service
 from app.services import categories as category_service
-from app.services import embeddings, ingest, scheduler
+from app.services import chat_runs, embeddings, ingest, scheduler
 from app.services import mail as mail_service
 from app.services import training as training_service
 
@@ -103,6 +103,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # One worker, concurrency 1: the LLM server handles a single request
     # at a time (-np 1), so files are processed strictly sequentially.
     ingest.queue.start(partial(ingest.process_file, async_session_factory))
+
+    # Chat messages still queued by an earlier run get their answers.
+    try:
+        await chat_runs.recover()
+    except Exception:
+        logger.exception("Could not resume queued chat messages")
 
     # Reminders and the daily briefing (one task; see app.services.scheduler).
     background = scheduler.get_scheduler(async_session_factory)

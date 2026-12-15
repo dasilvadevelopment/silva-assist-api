@@ -1,26 +1,32 @@
 """Saved chats: list, open, rename, delete, and reply (streamed).
 
-``POST /api/chats/{id}/reply`` stores the user's message, builds the
-model's context on the server (summary + recall from earlier chats + recent
-messages, see ``app.services.chats``) and streams the answer as SSE, the
-same frames as ``/api/llm/chat`` plus:
+Answers run on the server (``app.services.chat_runs``), not in the
+request: a message goes into the chat's queue and is answered in order,
+also when the app disconnects (phone locked). The app sends with
+``POST /api/chats/{id}/messages`` and follows with
+``GET /api/chats/{id}/events``; ``POST /api/chats/{id}/stop`` stops the
+running answer.
+
+``POST /api/chats/{id}/reply`` queues the user's message and streams its
+answer once its turn comes. The context is built on the server (summary
++ recall from earlier chats + recent messages, see
+``app.services.chats``); the frames are those of ``/api/llm/chat`` plus:
 
 - ``event: chat`` first — ``{"chat_id", "title", "user_message_id"}``;
 - ``event: recall`` when earlier chats were used —
   ``{"recalled": [{"chat_id", "chat_title", "date"}]}``;
 - ``event: sources`` before ``[DONE]`` with ``use_files``.
 
-The answer is saved when the stream ends — also when the app stops it
-early (then marked ``stopped``) — and its turn is embedded for recall.
+The answer is saved when it ends — also when it is stopped (then marked
+``stopped``) — and its turn is embedded for recall. Disconnecting does
+not stop it.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import uuid
-from collections.abc import AsyncIterator
 from datetime import datetime
 from typing import Any, Literal
 
@@ -32,23 +38,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api.routes import llm as llm_routes
-from app.core import database
-from app.core.config import get_settings
 from app.core.database import get_db
 from app.models.assistant import ActionStatus, PendingAction
-from app.models.chats import Chat, ChatMessage
+from app.models.chats import Chat, ChatMessage, QueuedMessage
 from app.schemas.files import FileFilter
-from app.services import actions as actions_service
-from app.services import agent
+from app.services import chat_runs
 from app.services import chats as chat_service
-from app.services.tools import ToolContext
 
 router = APIRouter(prefix="/api/chats", tags=["chats"])
 
 logger = logging.getLogger(__name__)
 
-#: Save tasks still running (kept referenced so they are not collected).
-_background: set[asyncio.Task] = set()
+#: Answer and save tasks still running (tests wait for them).
+_background: set[asyncio.Task] = chat_runs.background
 
 
 # --- schemas -------------------------------------------------------------------
@@ -73,6 +75,12 @@ class ChatSummary(BaseModel):
     updated_at: datetime
 
 
+class QueuedOut(BaseModel):
+    id: int
+    content: str
+    created_at: datetime
+
+
 class ChatOut(BaseModel):
     id: uuid.UUID
     title: str
@@ -80,6 +88,12 @@ class ChatOut(BaseModel):
     created_at: datetime
     updated_at: datetime
     messages: list[ChatMessageOut]
+    #: Sent while Silva was answering; answered in this order.
+    queued: list[QueuedOut] = []
+    #: An answer is being written right now (follow it with /events).
+    answering: bool = False
+    #: The queue waits until the user confirms or cancels a proposed change.
+    paused: bool = False
 
 
 class ChatCreate(BaseModel):
@@ -97,6 +111,11 @@ class ReplyRequest(BaseModel):
     #: Answer from the uploaded files (RAG), as in /api/llm/chat.
     use_files: bool = False
     filters: FileFilter | None = None
+
+
+class SendRequest(ReplyRequest):
+    #: Stop the running answer and answer this first (a voice message).
+    interrupt: bool = False
 
 
 class UploadNote(BaseModel):
@@ -122,7 +141,9 @@ def _message_out(message: ChatMessage) -> ChatMessageOut:
     )
 
 
-def _chat_out(chat: Chat) -> ChatOut:
+def _chat_out(
+    chat: Chat, queued: list[QueuedMessage] | None = None, paused: bool = False
+) -> ChatOut:
     return ChatOut(
         id=chat.id,
         title=chat.title,
@@ -130,7 +151,36 @@ def _chat_out(chat: Chat) -> ChatOut:
         created_at=chat.created_at,
         updated_at=chat.updated_at,
         messages=[_message_out(m) for m in chat.messages],
+        queued=[
+            QueuedOut(id=q.id, content=q.content, created_at=q.created_at)
+            for q in queued or []
+        ],
+        answering=chat_runs.is_answering(chat.id),
+        paused=paused,
     )
+
+
+async def _full_chat_out(session: AsyncSession, chat: Chat) -> ChatOut:
+    queued = list(
+        (
+            await session.execute(
+                select(QueuedMessage)
+                .where(QueuedMessage.chat_id == chat.id)
+                .order_by(QueuedMessage.first.desc(), QueuedMessage.id)
+            )
+        ).scalars()
+    )
+    paused = bool(queued) and (
+        await session.execute(
+            select(PendingAction.id)
+            .where(
+                PendingAction.chat_id == chat.id,
+                PendingAction.status == ActionStatus.PENDING.value,
+            )
+            .limit(1)
+        )
+    ).first() is not None
+    return _chat_out(chat, queued, paused)
 
 
 async def _load(session: AsyncSession, chat_id: uuid.UUID) -> Chat:
@@ -147,10 +197,6 @@ async def _load(session: AsyncSession, chat_id: uuid.UUID) -> Chat:
     if chat is None:
         raise HTTPException(status_code=404, detail="Chat not found")
     return chat
-
-
-def _event(name: str, payload: dict) -> bytes:
-    return f"event: {name}\ndata: {json.dumps(payload, default=str)}\n\n".encode()
 
 
 # --- endpoints -----------------------------------------------------------------
@@ -224,7 +270,7 @@ async def create_chat(body: ChatCreate, session: AsyncSession = Depends(get_db))
 
 @router.get("/{chat_id}", response_model=ChatOut)
 async def get_chat(chat_id: uuid.UUID, session: AsyncSession = Depends(get_db)) -> ChatOut:
-    return _chat_out(await _load(session, chat_id))
+    return await _full_chat_out(session, await _load(session, chat_id))
 
 
 @router.patch("/{chat_id}", response_model=ChatOut)
@@ -240,6 +286,7 @@ async def rename_chat(
 @router.delete("/{chat_id}", status_code=204)
 async def delete_chat(chat_id: uuid.UUID, session: AsyncSession = Depends(get_db)) -> None:
     chat = await _load(session, chat_id)
+    chat_runs.forget(chat_id)
     await session.delete(chat)
     await session.commit()
 
@@ -265,106 +312,55 @@ async def add_upload_note(
     return _message_out(message)
 
 
-def _recall_frames(recalled: list[chat_service.Recalled]) -> list[bytes]:
-    if not recalled:
-        return []
-    return [
-        _event(
-            "recall",
-            {
-                "recalled": [
-                    {
-                        "chat_id": str(r.chat_id),
-                        "chat_title": r.chat_title,
-                        "date": r.created_at.date().isoformat(),
-                    }
-                    for r in recalled
-                ]
-            },
-        )
-    ]
+@router.post("/{chat_id}/messages", response_model=QueuedOut, status_code=201)
+async def send_message(chat_id: uuid.UUID, body: SendRequest) -> QueuedOut:
+    """Queue a message; it's answered after what's already queued (or
+    right away). Follow the answers with ``GET /{chat_id}/events``."""
+    queued = await chat_runs.enqueue(
+        chat_id,
+        content=body.content.strip(),
+        model=body.model,
+        use_files=body.use_files,
+        filters=body.filters.model_dump(exclude_none=True) if body.filters else None,
+        interrupt=body.interrupt,
+    )
+    return QueuedOut(id=queued.id, content=queued.content, created_at=queued.created_at)
 
 
-def _answer_stream(
-    *,
-    chat_id: uuid.UUID,
-    question: str,
-    head: list[bytes],
-    runner: agent.Agent,
-    meta: dict,
-) -> StreamingResponse:
-    """Stream an answer and save it (also when stopped) when it ends."""
+@router.delete("/{chat_id}/queue/{queued_id}", status_code=204)
+async def remove_queued(chat_id: uuid.UUID, queued_id: int) -> None:
+    """Take a message out of the queue before Silva gets to it."""
+    if not await chat_runs.remove_queued(chat_id, queued_id):
+        raise HTTPException(status_code=404, detail="Not in the queue (already answered?)")
 
-    async def stream() -> AsyncIterator[bytes]:
-        collector = chat_service.DeltaCollector()
-        finished = False
-        try:
-            for frame in head:
-                yield frame
-            async for chunk in runner.stream():
-                collector.feed(chunk)
-                yield chunk
-            finished = True
-        finally:
-            collector.close()
-            sources = runner.ctx.state.sources
-            saved_meta = {**meta, **({"sources": sources} if sources else {})}
-            action = runner.result.action
-            # Runs even when the client stopped the stream (cancellation):
-            # the save continues as its own task.
-            task = asyncio.create_task(
-                chat_service.save_reply(
-                    database.async_session_factory,
-                    chat_id,
-                    question,
-                    collector.text,
-                    saved_meta or None,
-                    stopped=not finished,
-                    action_id=action.id if action is not None else None,
-                )
-            )
-            _background.add(task)
-            task.add_done_callback(_background.discard)
 
-    return llm_routes.sse_response(stream())
+@router.post("/{chat_id}/stop")
+async def stop_answer(chat_id: uuid.UUID) -> dict[str, bool]:
+    """Stop the running answer (saved as far as it got); the queue goes on."""
+    return {"stopped": chat_runs.stop(chat_id)}
+
+
+@router.get("/{chat_id}/events")
+async def follow_chat(chat_id: uuid.UUID, session: AsyncSession = Depends(get_db)) -> StreamingResponse:
+    """SSE: the running answer from its start, then every queued one, each
+    between ``event: run`` and ``event: run_end``; ``event: idle`` when the
+    queue is empty. Disconnecting changes nothing for the answers."""
+    await _load(session, chat_id)
+    return llm_routes.sse_response(chat_runs.follow_chat(chat_id))
 
 
 @router.post("/{chat_id}/reply")
-async def reply(
-    chat_id: uuid.UUID, body: ReplyRequest, session: AsyncSession = Depends(get_db)
-) -> StreamingResponse:
-    """Add the user's message and stream Silva's answer (see module docs)."""
-    chat = await _load(session, chat_id)
-    question = body.content.strip()
-    user_message = ChatMessage(chat_id=chat.id, role="user", kind="text", content=question)
-    session.add(user_message)
-    if chat.title == "New chat":
-        chat.title = chat_service.title_from(question)
-    chat.model = body.model
-    chat.updated_at = chat_service.now_local()
-    await session.commit()
-    chat = await _load(session, chat_id)  # with the new message
-
-    messages, recalled = await chat_service.build_context(session, chat, body.model)
-    ctx = ToolContext(session_factory=database.async_session_factory, chat_id=chat.id)
-    if body.use_files:
-        for source in await llm_routes.prepare_rag(body.model, body.filters, messages, session):
-            ctx.state.add_source({"type": "file", **source})
-
-    runner = agent.Agent(model=body.model, messages=messages, ctx=ctx, question=question)
-    await runner.start()
-
-    head = [
-        _event(
-            "chat",
-            {"chat_id": str(chat.id), "title": chat.title, "user_message_id": user_message.id},
-        ),
-        *_recall_frames(recalled),
-    ]
-    meta: dict = {}
-    if recalled:
-        meta["recalled"] = [{"chat_id": str(r.chat_id), "chat_title": r.chat_title} for r in recalled]
-    return _answer_stream(chat_id=chat.id, question=question, head=head, runner=runner, meta=meta)
+async def reply(chat_id: uuid.UUID, body: ReplyRequest) -> StreamingResponse:
+    """Queue the user's message and stream its answer (see module docs)."""
+    queued = await chat_runs.enqueue(
+        chat_id,
+        content=body.content.strip(),
+        model=body.model,
+        use_files=body.use_files,
+        filters=body.filters.model_dump(exclude_none=True) if body.filters else None,
+    )
+    run = chat_runs._state(chat_id).run_for(chat_runs.queued_key(queued.id))
+    return llm_routes.sse_response(chat_runs.follow_run(run))
 
 
 class ContinueRequest(BaseModel):
@@ -375,34 +371,18 @@ class ContinueRequest(BaseModel):
 async def continue_answer(
     chat_id: uuid.UUID, body: ContinueRequest, session: AsyncSession = Depends(get_db)
 ) -> StreamingResponse:
-    """Continue the answer that stopped for an action, once it is answered.
+    """Follow the rest of the answer that stopped for an action.
 
+    Confirming or cancelling the action already continues the answer on
+    the server; this streams it (and starts it, when that didn't happen).
     The model gets the chat as before plus its own tool calls of that
-    answer and the action's outcome (done, failed or cancelled), and
-    streams the rest of its answer — which may propose the next change.
+    answer and the action's outcome (done, failed or cancelled) — and may
+    propose the next change.
     """
     action = await session.get(PendingAction, body.action_id)
     if action is None or action.chat_id != chat_id:
         raise HTTPException(status_code=404, detail="Action not found in this chat")
     if action.status == ActionStatus.PENDING.value:
         raise HTTPException(status_code=409, detail="Confirm or cancel the action first")
-    chat = await _load(session, chat_id)
-    model = action.model or chat.model or get_settings().llm_default_model
-    exclude = [action.message_id] if action.message_id is not None else []
-    messages, _ = await chat_service.build_context(session, chat, model, exclude_ids=exclude)
-    turn = [*(action.turn_messages or []), actions_service.result_message(action)]
-    messages.extend(turn)
-
-    ctx = ToolContext(session_factory=database.async_session_factory, chat_id=chat.id)
-    runner = agent.Agent(
-        model=model,
-        messages=messages,
-        ctx=ctx,
-        question=action.question or "",
-        turn_messages=turn,
-    )
-    await runner.start()
-    head = [_event("chat", {"chat_id": str(chat.id), "title": chat.title})]
-    return _answer_stream(
-        chat_id=chat.id, question=action.question or "", head=head, runner=runner, meta={}
-    )
+    run = chat_runs.request_continue(chat_id, action.id)
+    return llm_routes.sse_response(chat_runs.follow_run(run))

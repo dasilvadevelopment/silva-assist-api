@@ -406,6 +406,66 @@ class TestAnswer:
 
 
 @db_only
+class TestAcceptSuggestions:
+    async def test_accept_all_takes_each_files_suggested_folder(
+        self, api_client, session_factory, env
+    ) -> None:
+        tmp_path, responses = env
+        # Low confidence → waiting, suggested bills/restaurant (exists).
+        known = await _processed(
+            session_factory, tmp_path, responses, _extraction_payload(confidence=0.3)
+        )
+        # New folder without a caption → waiting, suggested "restaurant".
+        new = await _processed(
+            session_factory,
+            tmp_path,
+            responses,
+            _extraction_payload(
+                category_path="restaurant",
+                category_description="Restaurant, café and bar bills",
+            ),
+        )
+        # An old waiting row without any suggestion is skipped.
+        bare = await _processed(
+            session_factory, tmp_path, responses, _extraction_payload(confidence=0.3)
+        )
+        async with session_factory() as session:
+            record = await session.get(File, uuid.UUID(bare))
+            record.category = None
+            await session.commit()
+        for file_id in (known, new, bare):
+            assert (await _get(session_factory, file_id)).status == FileStatus.NEEDS_REVIEW.value
+
+        response = await api_client.post("/api/files/accept-suggestions", json={})
+        assert response.status_code == 200
+        body = response.json()
+        assert body["accepted"] == 2 and body["failed"] == []
+        assert body["skipped"] == [bare] and body["created_folders"] == ["restaurant"]
+
+        known_record = await _get(session_factory, known)
+        assert known_record.status == FileStatus.DONE.value and known_record.question is None
+        assert known_record.stored_path.startswith("bills/restaurant/")
+        assert (await _get(session_factory, new)).stored_path.startswith("restaurant/")
+        assert (await _get(session_factory, bare)).status == FileStatus.NEEDS_REVIEW.value
+        assert "restaurant" in await _paths(session_factory)
+
+    async def test_accept_only_the_given_files(self, api_client, session_factory, env) -> None:
+        tmp_path, responses = env
+        first = await _processed(
+            session_factory, tmp_path, responses, _extraction_payload(confidence=0.3)
+        )
+        second = await _processed(
+            session_factory, tmp_path, responses, _extraction_payload(confidence=0.3)
+        )
+        response = await api_client.post(
+            "/api/files/accept-suggestions", json={"file_ids": [first]}
+        )
+        assert response.json()["accepted"] == 1
+        assert (await _get(session_factory, first)).status == FileStatus.DONE.value
+        assert (await _get(session_factory, second)).status == FileStatus.NEEDS_REVIEW.value
+
+
+@db_only
 class TestPatchCorrections:
     async def test_patch_moves_the_file_and_clears_the_question(
         self, api_client, session_factory, env

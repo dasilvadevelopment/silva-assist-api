@@ -20,6 +20,9 @@ from app.core.config import get_settings
 from app.core.database import async_session_factory, get_db
 from app.models.files import File, FileStatus
 from app.schemas.files import (
+    AcceptFailure,
+    AcceptSuggestionsIn,
+    AcceptSuggestionsResult,
     Breadcrumb,
     BrowseResult,
     FacetBucket,
@@ -417,35 +420,20 @@ async def patch_file(
     return file_record
 
 
-@router.post("/{file_id}/answer", response_model=FileOut)
-async def answer_file(
-    file_id: uuid.UUID,
-    answer: FileAnswer,
-    session: AsyncSession = Depends(get_db),
-) -> File:
-    """Answer a file's open question with one of its options or a custom path.
+async def _place_answer(
+    session: AsyncSession, file_record: File, path: str, description: str | None = None
+) -> list[str]:
+    """Put a waiting file in ``path`` and close its question; commits.
 
-    Missing categories/subcategories in the chosen path are created (with
-    the description the classifier proposed for that option, or the one
-    given in the body; editable later via /api/categories). The file is
-    then moved into place, its question cleared and its status set to
-    ``done``.
+    Missing folders are created with the description the classifier
+    proposed for that option (or ``description``). Undoes the disk move
+    when the commit fails. Returns the folders that were created. The
+    caller re-indexes the file.
     """
-    file_record = await session.get(File, file_id)
-    if file_record is None:
-        raise HTTPException(status_code=404, detail="File not found")
-    if file_record.status != FileStatus.NEEDS_REVIEW.value:
-        raise HTTPException(status_code=409, detail="This file has no open question")
-
-    try:
-        path = category_service.normalize_path(answer.path)
-    except category_service.CategoryError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
-
     option = next(
         (opt for opt in file_record.options or [] if opt.get("path") == path), {}
     )
-    description = answer.description or option.get("description")
+    description = description or option.get("description")
     if not description and path == file_record.category:
         description = (file_record.extracted_data or {}).get("category_description")
     created = await category_service.ensure_path(
@@ -473,6 +461,78 @@ async def answer_file(
         if move is not None:
             await asyncio.to_thread(storage.atomic_move, move[1], move[0])
         raise
+    return created
+
+
+@router.post("/accept-suggestions", response_model=AcceptSuggestionsResult)
+async def accept_suggestions(
+    body: AcceptSuggestionsIn = Body(default_factory=AcceptSuggestionsIn),
+    session: AsyncSession = Depends(get_db),
+) -> AcceptSuggestionsResult:
+    """Put waiting files in their suggested folder (``file.category``), as
+    if each question was answered with it. Without ``file_ids``: every file
+    waiting for input. New folders are created; files without a suggestion
+    are skipped. Each file is committed on its own, so one failure doesn't
+    undo the others; re-indexing runs in the background."""
+    stmt = select(File).where(File.status == FileStatus.NEEDS_REVIEW.value)
+    if body.file_ids is not None:
+        stmt = stmt.where(File.id.in_(body.file_ids))
+    files = list((await session.execute(stmt.order_by(File.created_at))).scalars())
+
+    result = AcceptSuggestionsResult()
+    accepted: list[str] = []
+    for file_record in files:
+        if not file_record.category:
+            result.skipped.append(file_record.id)
+            continue
+        file_id = file_record.id
+        try:
+            path = category_service.normalize_path(file_record.category)
+            created = await _place_answer(session, file_record, path)
+        except Exception as exc:  # noqa: BLE001 — report, go on with the rest
+            logger.exception("Accepting the suggestion for file %s failed", file_id)
+            await session.rollback()
+            result.failed.append(AcceptFailure(id=file_id, error=str(exc) or type(exc).__name__))
+            continue
+        accepted.append(str(file_id))
+        result.created_folders.extend(c for c in created if c not in result.created_folders)
+    result.accepted = len(accepted)
+    logger.info(
+        "Accepted %d suggestion(s), %d skipped, %d failed",
+        result.accepted,
+        len(result.skipped),
+        len(result.failed),
+    )
+    file_tools.reindex_later(async_session_factory, accepted)
+    return result
+
+
+@router.post("/{file_id}/answer", response_model=FileOut)
+async def answer_file(
+    file_id: uuid.UUID,
+    answer: FileAnswer,
+    session: AsyncSession = Depends(get_db),
+) -> File:
+    """Answer a file's open question with one of its options or a custom path.
+
+    Missing categories/subcategories in the chosen path are created (with
+    the description the classifier proposed for that option, or the one
+    given in the body; editable later via /api/categories). The file is
+    then moved into place, its question cleared and its status set to
+    ``done``.
+    """
+    file_record = await session.get(File, file_id)
+    if file_record is None:
+        raise HTTPException(status_code=404, detail="File not found")
+    if file_record.status != FileStatus.NEEDS_REVIEW.value:
+        raise HTTPException(status_code=409, detail="This file has no open question")
+
+    try:
+        path = category_service.normalize_path(answer.path)
+    except category_service.CategoryError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    created = await _place_answer(session, file_record, path, answer.description)
     await session.refresh(file_record)
     logger.info(
         "Answered file %s → %s%s",

@@ -103,6 +103,26 @@ class FileAnswer(BaseModel):
     description: str | None = None
 
 
+class AcceptSuggestionsIn(BaseModel):
+    """Body of POST /api/files/accept-suggestions: which waiting files to
+    put in their suggested folder (``None`` = all of them)."""
+
+    file_ids: list[uuid.UUID] | None = None
+
+
+class AcceptFailure(BaseModel):
+    id: uuid.UUID
+    error: str
+
+
+class AcceptSuggestionsResult(BaseModel):
+    accepted: int = 0
+    #: Waiting files without a suggested folder (left waiting).
+    skipped: list[uuid.UUID] = []
+    failed: list[AcceptFailure] = []
+    created_folders: list[str] = []
+
+
 class CategoryNode(BaseModel):
     """A node of the category tree (GET /api/categories).
 

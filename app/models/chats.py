@@ -7,7 +7,16 @@ from datetime import datetime
 from typing import Any
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import BigInteger, DateTime, ForeignKey, Identity, String, Text, func
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Identity,
+    String,
+    Text,
+    func,
+)
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -69,3 +78,26 @@ class ChatMessage(Base):
 
 
 __all__ = ["Chat", "ChatMessage"]
+
+
+class QueuedMessage(Base):
+    """A message sent while Silva was still answering. It becomes a
+    ``ChatMessage`` when its turn comes (so the conversation stays in
+    order), answered by the server whether or not the app is open."""
+
+    __tablename__ = "chat_queue"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    chat_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("chats.id", ondelete="CASCADE"), index=True
+    )
+    content: Mapped[str] = mapped_column(Text)
+    model: Mapped[str] = mapped_column(String(100))
+    use_files: Mapped[bool] = mapped_column(Boolean, default=False)
+    #: FileFilter fields for ``use_files``.
+    filters: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    #: Goes before the rest of the queue (a voice message that interrupted).
+    first: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )

@@ -21,7 +21,7 @@ from app.core.config import get_settings
 from app.models.chats import Chat, ChatMessage
 from app.models.files import EMBEDDING_DIMENSION
 from app.services import chats as chat_service
-from app.services import embeddings
+from app.services import embeddings, push
 from tests.test_db_ingest import _db_reachable, api_client, session_factory  # noqa: F401
 
 db_only = pytest.mark.skipif(not _db_reachable(), reason="PostgreSQL not reachable")
@@ -92,7 +92,8 @@ def llm(monkeypatch, session_factory):
 async def _drain() -> None:
     """Wait for the background save/embed tasks of finished replies."""
     while chats_route._background:
-        await asyncio.gather(*list(chats_route._background))
+        # A stopped answer's task ends cancelled; that's expected.
+        await asyncio.gather(*list(chats_route._background), return_exceptions=True)
 
 
 async def _reply(client, chat_id: str, text: str, **extra) -> str:
@@ -283,3 +284,164 @@ class TestChats:
         await _reply(api_client, chat_id, "My insurance number is 123.")
         body = await _reply(api_client, chat_id, "What was my insurance number?")
         assert "event: recall" not in body
+
+
+# --- server-side answers and the queue ---------------------------------------------
+
+
+@pytest.fixture
+def pushes(monkeypatch):
+    sent: list = []
+
+    async def fake_notify(factory, notification, *, force=False):
+        sent.append(notification)
+        return 1
+
+    monkeypatch.setattr(push, "notify", fake_notify)
+    return sent
+
+
+class _Gate:
+    """A first answer that stops halfway until released."""
+
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    def stream(self):
+        gate = self
+
+        class SlowStream:
+            async def aiter_raw(self):
+                yield sse("Half ")[0]
+                gate.started.set()
+                await gate.release.wait()
+                yield sse("klaar.")[0]
+                yield b"data: [DONE]\n\n"
+
+            async def aclose(self) -> None:
+                pass
+
+        return SlowStream()
+
+
+def _gated(monkeypatch, answers: list[str]) -> tuple[_Gate, list[str]]:
+    gate = _Gate()
+    asked: list[str] = []
+
+    async def fake_open(model, messages, tools=None):
+        asked.append(messages[-1]["content"])
+        if len(asked) == 1:
+            return FakeStream([]), gate.stream()
+        return FakeStream([]), FakeStream(sse(answers.pop(0) if answers else "OK."))
+
+    monkeypatch.setattr(llm_routes, "open_upstream", fake_open)
+    return gate, asked
+
+
+async def _send(client, chat_id: str, text: str) -> dict:
+    response = await client.post(
+        f"/api/chats/{chat_id}/messages", json={"model": "qwen4", "content": text}
+    )
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def _conversation(chat: dict) -> list[tuple[str, str]]:
+    return [(m["role"], m["content"]) for m in chat["messages"]]
+
+
+@db_only
+class TestServerSideAnswers:
+    async def test_queued_messages_are_answered_in_order_with_nobody_watching(
+        self, api_client, llm, pushes
+    ) -> None:
+        llm["answers"] = ["Eerste.", "Tweede."]
+        chat_id = await _new_chat(api_client)
+        await _send(api_client, chat_id, "een")
+        await _send(api_client, chat_id, "twee")
+        await _drain()
+
+        chat = (await api_client.get(f"/api/chats/{chat_id}")).json()
+        assert _conversation(chat) == [
+            ("user", "een"),
+            ("assistant", "Eerste."),
+            ("user", "twee"),
+            ("assistant", "Tweede."),
+        ]
+        assert chat["queued"] == [] and chat["answering"] is False
+        # The second answer saw the first one, in order.
+        assert [m["content"] for m in llm["sent"][1][-3:]] == ["een", "Eerste.", "twee"]
+        # Nobody was following: each finished answer is pushed.
+        assert [n.channel for n in pushes] == ["Chat", "Chat"]
+        assert pushes[0].url.startswith(f"silva://chat?id={chat_id}&n=") and pushes[0].body == "Eerste."
+
+    async def test_stop_the_running_answer_and_remove_a_queued_message(
+        self, api_client, llm, pushes, monkeypatch
+    ) -> None:
+        gate, asked = _gated(monkeypatch, ["Derde."])
+        chat_id = await _new_chat(api_client)
+        await _send(api_client, chat_id, "een")
+        await asyncio.wait_for(gate.started.wait(), 5)
+        two = await _send(api_client, chat_id, "twee")
+        await _send(api_client, chat_id, "drie")
+
+        chat = (await api_client.get(f"/api/chats/{chat_id}")).json()
+        assert chat["answering"] is True and chat["paused"] is False
+        assert [q["content"] for q in chat["queued"]] == ["twee", "drie"]
+        assert (await api_client.delete(f"/api/chats/{chat_id}/queue/{two['id']}")).status_code == 204
+        assert (await api_client.delete(f"/api/chats/{chat_id}/queue/{two['id']}")).status_code == 404
+
+        assert (await api_client.post(f"/api/chats/{chat_id}/stop")).json() == {"stopped": True}
+        await _drain()
+        chat = (await api_client.get(f"/api/chats/{chat_id}")).json()
+        assert _conversation(chat) == [
+            ("user", "een"),
+            ("assistant", "Half "),
+            ("user", "drie"),
+            ("assistant", "Derde."),
+        ]
+        assert chat["messages"][1]["meta"]["stopped"] is True
+        assert asked == ["een", "drie"]
+        # A stopped answer is not announced; the one after it is.
+        assert [n.body for n in pushes] == ["Derde."]
+        assert (await api_client.post(f"/api/chats/{chat_id}/stop")).json() == {"stopped": False}
+
+    async def test_events_replay_the_running_answer_then_follow_the_queue(
+        self, api_client, llm, pushes, monkeypatch
+    ) -> None:
+        gate, _ = _gated(monkeypatch, ["Tweede."])
+        chat_id = await _new_chat(api_client)
+        await _send(api_client, chat_id, "een")
+        await asyncio.wait_for(gate.started.wait(), 5)
+        await _send(api_client, chat_id, "twee")
+
+        # The app (re)attaches halfway through the first answer.
+        follow = asyncio.create_task(api_client.get(f"/api/chats/{chat_id}/events"))
+        await asyncio.sleep(0.2)
+        gate.release.set()
+        body = (await asyncio.wait_for(follow, 10)).text
+        await _drain()
+
+        names = [frame.split("\n")[0] for frame in body.split("\n\n") if frame.startswith("event:")]
+        assert [n for n in names if n in ("event: run", "event: run_end", "event: idle")] == [
+            "event: run",
+            "event: run_end",
+            "event: run",
+            "event: run_end",
+            "event: idle",
+        ]
+        texts = [
+            json.loads(line[6:])["choices"][0]["delta"]["content"]
+            for line in body.split("\n")
+            if line.startswith("data: {\"choices\"")
+        ]
+        assert texts == ["Half ", "klaar.", "Tweede."]
+        assert "[DONE]" not in body
+        # Someone was watching both answers: no pushes.
+        assert pushes == []
+
+    async def test_events_on_an_idle_chat_end_right_away(self, api_client, llm) -> None:
+        chat_id = await _new_chat(api_client)
+        body = (await api_client.get(f"/api/chats/{chat_id}/events")).text
+        assert body.startswith("event: idle")

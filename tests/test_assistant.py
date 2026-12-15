@@ -18,7 +18,7 @@ import app.core.database as database
 from app.api.routes import llm as llm_routes
 from app.models.assistant import ActionStatus, Memory, PendingAction
 from app.models.chats import ChatMessage
-from app.services import agent, chats as chat_service, embeddings, memory, web
+from app.services import agent, chats as chat_service, embeddings, memory, push, web
 from app.core.config import get_settings
 from app.services.tools import ToolError
 from tests.test_chats import TopicEmbedder, _drain, _new_chat
@@ -260,6 +260,42 @@ class TestToolCalling:
         assert statuses[-1] == "Reading the results…"
         assert answer_text(body) == "Niets."  # thinking never ends up in the answer
 
+    async def test_queue_waits_for_the_confirmation_then_goes_on(
+        self, api_client, model, monkeypatch
+    ) -> None:
+        async def no_push(*args, **kwargs):
+            return 0
+
+        monkeypatch.setattr(push, "notify", no_push)
+        model["rounds"] = [
+            tool_round(("remember", {"fact": "Kevin's car MOT is in March"}), text="Ik onthoud het. "),
+        ]
+        chat_id = await _new_chat(api_client)
+        body = await _reply(api_client, chat_id, "Onthoud dat mijn APK in maart is")
+        action_id = [p for n, p in events(body) if n == "confirm"][0]["action_id"]
+
+        # Sent while the change waits: it waits too.
+        queued = await api_client.post(
+            f"/api/chats/{chat_id}/messages", json={"model": "qwen4", "content": "En verder?"}
+        )
+        assert queued.status_code == 201
+        await _drain()
+        chat = (await api_client.get(f"/api/chats/{chat_id}")).json()
+        assert chat["paused"] is True and [q["content"] for q in chat["queued"]] == ["En verder?"]
+        assert chat["messages"][-1]["kind"] == "action"
+
+        # Confirming continues that answer, then the queue goes on.
+        model["rounds"] = [text_round("Genoteerd!"), text_round("Verder niets.")]
+        await api_client.post(f"/api/actions/{action_id}/confirm", json={})
+        await _drain()
+        chat = (await api_client.get(f"/api/chats/{chat_id}")).json()
+        assert chat["queued"] == [] and chat["paused"] is False
+        assert [m["content"] for m in chat["messages"][-3:]] == [
+            "Genoteerd!",
+            "En verder?",
+            "Verder niets.",
+        ]
+
     async def test_change_waits_for_confirmation_then_continues(
         self, api_client, model, session_factory
     ) -> None:
@@ -282,12 +318,14 @@ class TestToolCalling:
         action_id = confirm[0]["action_id"]
         assert card["meta"]["action"]["id"] == action_id
 
+        # Confirming continues the answer on the server right away.
+        model["rounds"] = [text_round("Genoteerd!")]
         confirmed = await api_client.post(f"/api/actions/{action_id}/confirm", json={})
         assert confirmed.status_code == 200 and confirmed.json()["status"] == "done"
         again = await api_client.post(f"/api/actions/{action_id}/confirm", json={})
         assert again.status_code == 409
 
-        model["rounds"] = [text_round("Genoteerd!")]
+        # /continue follows that answer (it doesn't run it a second time).
         continued = await api_client.post(
             f"/api/chats/{chat_id}/continue", json={"action_id": action_id}
         )
@@ -320,10 +358,13 @@ class TestToolCalling:
         chat_id = await _new_chat(api_client)
         body = await _reply(api_client, chat_id, "Onthoud dat ik thee lekker vind")
         action_id = [p for n, p in events(body) if n == "confirm"][0]["action_id"]
+        # Confirming continues the answer on the server: let that finish.
+        model["rounds"] = [text_round("Genoteerd!")]
         edited = await api_client.post(
             f"/api/actions/{action_id}/confirm", json={"args": {"fact": "Likes green tea"}}
         )
         assert edited.json()["summary"] == "Remember: Likes green tea"
+        await api_client.post(f"/api/chats/{chat_id}/continue", json={"action_id": action_id})
         async with session_factory() as session:
             assert [m.content for m in (await session.execute(select(Memory))).scalars()] == [
                 "Likes green tea"

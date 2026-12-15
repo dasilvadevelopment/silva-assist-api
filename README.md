@@ -216,6 +216,14 @@ curl "http://127.0.0.1:8000/api/files?status=needs_review"      # all open quest
 A `PATCH` with corrections also files a waiting document (and clears
 its question).
 
+**Take the suggestions.** Every waiting file also has the model's own
+pick (its `category`/`subcategory`). `POST /api/files/accept-suggestions`
+files them all there in one go (oldest first; `{"file_ids": [...]}` for
+only some), creating missing folders. Files without a suggestion stay;
+the result lists `accepted`, `skipped`, `failed` and `created_folders`.
+In the app: "Take suggestion" on each question, and "Accept all
+suggestions" on the Files tab.
+
 ### Browsing folders
 
 `GET /api/files/browse?path=bills/restaurant` lists one folder's
@@ -237,8 +245,13 @@ sends the new message and can reopen any earlier chat.
 
 ```bash
 curl -X POST $API/api/chats -H "$AUTH" -H 'Content-Type: application/json' -d '{}'   # -> {"id": ...}
+curl -X POST $API/api/chats/<id>/messages -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"model": "qwen4", "content": "Wanneer verloopt mijn autoverzekering?"}'          # -> queued
+curl -N $API/api/chats/<id>/events -H "$AUTH"           # SSE: follow the answers until idle
 curl -N -X POST $API/api/chats/<id>/reply -H "$AUTH" -H 'Content-Type: application/json' \
-  -d '{"model": "qwen4", "content": "Wanneer verloopt mijn autoverzekering?"}'          # SSE
+  -d '{"model": "qwen4", "content": "..."}'               # send + follow that one answer (SSE)
+curl -X POST $API/api/chats/<id>/stop -H "$AUTH"         # stop the running answer
+curl -X DELETE $API/api/chats/<id>/queue/<queued_id> -H "$AUTH"
 curl "$API/api/chats?q=insurance" -H "$AUTH"           # list (newest first) / search
 curl $API/api/chats/<id> -H "$AUTH"                    # with all messages
 curl -X PATCH $API/api/chats/<id> -H "$AUTH" -H 'Content-Type: application/json' -d '{"title": "Insurance"}'
@@ -260,8 +273,22 @@ chats, and the chat's recent messages.
   from …". Measured with the real model: a Dutch question about the car
   insurance matched the English chat about it at 0.85; unrelated
   questions scored 0.77–0.81.
-- The stream starts with `event: chat` (`chat_id`, title). The answer is
-  saved when the stream ends — also when the app stops it (`stopped`).
+- **Answers run on the server.** A message goes into the chat's queue
+  (`chat_queue`) and is answered in order, whether or not anyone is
+  connected — locking the phone doesn't stop it. Messages sent while
+  Silva is answering wait their turn (`GET /api/chats/<id>` lists them
+  under `queued`, with `answering`); `"interrupt": true` (voice) stops the
+  running answer and goes first. While a proposed change waits for
+  Confirm/Cancel (`paused`) the queue waits too; confirming continues
+  that answer on the server, then the queue goes on. A queue that was
+  waiting when the API restarted is picked up on startup.
+- `/events` replays the running answer and follows the queue: each
+  answer is wrapped in `event: run` … `event: run_end` (`message_id`,
+  `stopped`); `event: idle` ends the stream. Inside, as before:
+  `event: chat` (`chat_id`, title), deltas, `tool`, `status`, `sources`,
+  `confirm`. The answer is saved when it ends — also when stopped.
+- An answer that finishes while nobody follows the chat is pushed
+  (channel "Chat"; the link `silva://chat?id=…` opens that chat).
 - `POST /api/chats/<id>/uploads` records files sent from the chat with their
   note; they are shown when the chat is reopened, never sent to the model.
 
@@ -302,7 +329,8 @@ a failing query rewrite falls back to the original user message.
 ## Assistant: tools, memory, planning, notifications, voice
 
 After `git pull`: `uv sync` and `uv run alembic upgrade head` (migrations
-0008 assistant, 0009 notifications) before starting the API.
+0008 assistant, 0009 notifications, 0013 workout templates, 0014 chat
+queue) before starting the API.
 
 ### Tools and confirmations
 

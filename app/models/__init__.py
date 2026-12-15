@@ -9,7 +9,7 @@ from app.models.assistant import (
     SentNotification,
 )
 from app.models.auth import ApiToken
-from app.models.chats import Chat, ChatMessage
+from app.models.chats import Chat, ChatMessage, QueuedMessage
 from app.models.files import Base, File, FileChunk, FileStatus
 from app.models.health import (
     BodyDaily,
@@ -48,6 +48,7 @@ __all__ = [
     "Memory",
     "PendingAction",
     "PushDevice",
+    "QueuedMessage",
     "SavedMeal",
     "SentNotification",
     "TemplateExercise",

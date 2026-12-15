@@ -15,6 +15,7 @@ from app.core import database
 from app.core.database import get_db
 from app.models.assistant import ActionStatus, Memory, PendingAction
 from app.services import actions as action_service
+from app.services import chat_runs
 from app.services import memory as memory_service
 from app.services.tools import ToolError
 
@@ -75,14 +76,17 @@ async def list_actions(
 
 @router.post("/api/actions/{action_id}/confirm", response_model=ActionOut)
 async def confirm_action(action_id: uuid.UUID, body: ConfirmRequest | None = None) -> ActionOut:
-    """Run the change (with the user's edits). A chat continues its answer
-    afterwards with ``POST /api/chats/{chat_id}/continue``."""
+    """Run the change (with the user's edits). In a chat, the answer that
+    proposed it then continues on the server (follow it with
+    ``POST /api/chats/{chat_id}/continue`` or ``/events``)."""
     try:
         action = await action_service.confirm(
             database.async_session_factory, action_id, body.args if body else None
         )
     except action_service.ActionNotPending as exc:
         raise HTTPException(status_code=409, detail="This action was already answered") from exc
+    if action.chat_id is not None:
+        chat_runs.request_continue(action.chat_id, action.id)
     return _out(action)
 
 
@@ -92,6 +96,9 @@ async def cancel_action(action_id: uuid.UUID) -> ActionOut:
         action = await action_service.cancel(database.async_session_factory, action_id)
     except action_service.ActionNotPending as exc:
         raise HTTPException(status_code=409, detail="This action was already answered") from exc
+    if action.chat_id is not None:
+        # No answer follows a cancel; messages queued behind the change go on.
+        chat_runs.kick(action.chat_id)
     return _out(action)
 
 
