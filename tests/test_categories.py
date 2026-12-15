@@ -145,10 +145,14 @@ async def _pending_image(session_factory, tmp_path, name: str = "bill.jpg") -> s
         return str(record.id)
 
 
-async def _processed(session_factory, tmp_path, responses, payload: dict) -> str:
-    """Run the real pipeline on a fresh inbox image with ``payload``."""
-    await _seed_tree(session_factory)
-    file_id = await _pending_image(session_factory, tmp_path)
+async def _processed(
+    session_factory, tmp_path, responses, payload: dict, *, seed: bool = True, name: str = "bill.jpg"
+) -> str:
+    """Run the real pipeline on a fresh inbox image with ``payload``
+    (``seed=False`` for the second file of a test)."""
+    if seed:
+        await _seed_tree(session_factory)
+    file_id = await _pending_image(session_factory, tmp_path, name)
     responses.append(payload)
     await ingest._run_pipeline(session_factory, file_id)
     return file_id
@@ -424,10 +428,17 @@ class TestAcceptSuggestions:
                 category_path="restaurant",
                 category_description="Restaurant, café and bar bills",
             ),
+            seed=False,
+            name="dinner.jpg",
         )
         # An old waiting row without any suggestion is skipped.
         bare = await _processed(
-            session_factory, tmp_path, responses, _extraction_payload(confidence=0.3)
+            session_factory,
+            tmp_path,
+            responses,
+            _extraction_payload(confidence=0.3),
+            seed=False,
+            name="old.jpg",
         )
         async with session_factory() as session:
             record = await session.get(File, uuid.UUID(bare))
@@ -455,7 +466,12 @@ class TestAcceptSuggestions:
             session_factory, tmp_path, responses, _extraction_payload(confidence=0.3)
         )
         second = await _processed(
-            session_factory, tmp_path, responses, _extraction_payload(confidence=0.3)
+            session_factory,
+            tmp_path,
+            responses,
+            _extraction_payload(confidence=0.3),
+            seed=False,
+            name="lunch.jpg",
         )
         response = await api_client.post(
             "/api/files/accept-suggestions", json={"file_ids": [first]}
